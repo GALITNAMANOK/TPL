@@ -10,7 +10,7 @@ jobs:
       - name: Ping site (keeps Render awake)
         run: |
           for i in 1 2 3; do
-            code=$(curl -s -o /dev/null -m 60 -w "%{http_code}" https://tagapaslang-menu.onrender.com/health || true)
+            code=$(curl -s -o /dev/null -m 60 -w "%{http_code}" https://tagapaslang-menu-hfoe.onrender.com/health || true)
             echo "attempt $i -> HTTP $code"
             [ "$code" = "200" ] && exit 0
             sleep 20

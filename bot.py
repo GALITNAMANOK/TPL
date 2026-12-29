@@ -28,7 +28,7 @@ import discord
 from discord import app_commands
 
 TOKEN = os.environ["DISCORD_TOKEN"].strip()
-WEB = os.environ.get("WEB_URL", "https://tagapaslang-menu.onrender.com").rstrip("/")
+WEB = os.environ.get("WEB_URL", "https://tagapaslang-menu-hfoe.onrender.com").rstrip("/")
 KEY = os.environ["BOT_API_KEY"].strip()
 GUILD_ID = os.environ.get("GUILD_ID", "").strip()
 ADMIN_IDS = {x.strip() for x in os.environ.get("ADMIN_IDS", "").split(",") if x.strip()}
