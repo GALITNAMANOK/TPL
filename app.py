@@ -19,6 +19,7 @@ import base64
 import hashlib
 import re
 import hmac
+import ipaddress
 import json
 from collections import deque
 import os
@@ -1060,7 +1061,25 @@ async def _seclog_post(session, payload, kind="other"):
 
 
 def client_ip(req):
-    return req.headers.get("X-Forwarded-For", req.remote or "").split(",")[0].strip()
+    """Real caller IP. Render sits behind Cloudflare, which sets CF-Connecting-IP itself;
+    X-Forwarded-For can carry entries made up by the client, so it is only the fallback."""
+    for v in (req.headers.get("CF-Connecting-IP", ""),
+              req.headers.get("X-Forwarded-For", "").split(",")[0], req.remote or ""):
+        try:
+            return str(ipaddress.ip_address(v.strip()))
+        except ValueError:
+            continue
+    return ""
+
+
+def geo_text(g):
+    """Location line for #logs. IP geolocation is an estimate, so the label says so."""
+    loc = ", ".join(x for x in (g.get("city"), g.get("region"), g.get("country")) if x)
+    if not loc:
+        return "unknown"
+    if g.get("vpn"):
+        return loc + "\n(VPN/host location, not the user's)"
+    return loc + ("\n(mobile data, may be far off)" if g.get("mobile") else "")
 
 
 def _mask(s):
@@ -1071,22 +1090,26 @@ def _mask(s):
 async def geo_lookup(session, ip):
     """Best-effort city-level geo. Returns {} on any failure — telemetry must never break a request.
     Note: this sends the user's IP to ip-api.com (keyless, rate-limited). Swap for a local GeoLite2 db if unwanted."""
-    if not ip or ip.startswith(("127.", "10.", "192.168.", "172.", "::1")):
+    try:
+        if not ipaddress.ip_address(ip).is_global:
+            return {}
+    except ValueError:
         return {}
     hit = _geo_cache.get(ip)
     if hit and time.time() - hit[1] < 86400:
         return hit[0]
     g = {}
     try:
-        async with session.get(f"http://ip-api.com/json/{ip}?fields=status,country,regionName,city,isp,proxy,hosting",
+        async with session.get(f"http://ip-api.com/json/{ip}?fields=status,country,regionName,city,isp,mobile,proxy,hosting",
                                timeout=aiohttp.ClientTimeout(total=4)) as r:
             j = await r.json()
         if j.get("status") == "success":
             g = {"country": j.get("country"), "region": j.get("regionName"), "city": j.get("city"),
-                 "isp": j.get("isp"), "vpn": bool(j.get("proxy") or j.get("hosting"))}
+                 "isp": j.get("isp"), "mobile": bool(j.get("mobile")), "vpn": bool(j.get("proxy") or j.get("hosting"))}
     except Exception:
         g = {}
-    _geo_cache[ip] = (g, time.time())
+    if g:  # never cache a failed lookup, or the IP shows "unknown" for a day
+        _geo_cache[ip] = (g, time.time())
     return g
 
 
@@ -1104,15 +1127,15 @@ async def seclog_menu_open(app, ip, name, plan, machokey, server="", ingame="", 
         seen["ts"][ip] = time.time()
     try:
         g = await geo_lookup(session, ip)
-        loc = ", ".join(x for x in (g.get("city"), g.get("region"), g.get("country")) if x) or "unknown"
+        loc = geo_text(g)
         distinct = len(seen["ips"])
         moved = new_ip and distinct > 1
         fields = [
-            {"name": "👤 Name", "value": name or "—", "inline": True},
+            {"name": "👤 Key owner", "value": name or "—", "inline": True},
             {"name": "📦 Plan", "value": plan or "—", "inline": True},
             {"name": "🔑 Macho key", "value": f"`{_mask(machokey)}`", "inline": True},
             {"name": "🌐 IP", "value": f"`{ip or '—'}`", "inline": True},
-            {"name": "📍 Location", "value": loc, "inline": True},
+            {"name": "📍 Approx. location (by IP)", "value": loc, "inline": True},
             {"name": "🏢 ISP", "value": (g.get("isp") or "—") + (" ⚠️ VPN/host" if g.get("vpn") else ""), "inline": True},
         ]
         if ingame:
@@ -1122,7 +1145,7 @@ async def seclog_menu_open(app, ip, name, plan, machokey, server="", ingame="", 
         if distinct > 1:
             fields.append({"name": "Distinct IPs on this key", "value": str(distinct) + (" — possible sharing" if distinct > 2 else ""), "inline": False})
         title = ("🕹️ Menu opened in-game" if source == "ingame"
-                 else ("🌍 Key used from a NEW location" if moved else "🖥️ Menu opened"))
+                 else ("🌍 Key used from a NEW location" if moved else "🖥️ Menu loaded"))
         payload = {"username": "Tagapaslang Security", "embeds": [{
             "title": title,
             "color": 0x6CB8FF if source == "ingame" else (0xF0B840 if moved else 0x9B6BFF), "fields": fields,
@@ -1141,13 +1164,13 @@ async def seclog_online(app, ip, name, plan, machokey, ingame=""):
     session = app["http"]
     try:
         g = await geo_lookup(session, ip)
-        loc = ", ".join(x for x in (g.get("city"), g.get("region"), g.get("country")) if x) or "unknown"
+        loc = geo_text(g)
         fields = [
-            {"name": "👤 Name", "value": name or "—", "inline": True},
+            {"name": "👤 Key owner", "value": name or "—", "inline": True},
             {"name": "📦 Plan", "value": plan or "—", "inline": True},
             {"name": "🔑 Macho key", "value": f"`{_mask(machokey)}`", "inline": True},
             {"name": "🌐 IP", "value": f"`{ip or '—'}`", "inline": True},
-            {"name": "📍 Location", "value": loc, "inline": True},
+            {"name": "📍 Approx. location (by IP)", "value": loc, "inline": True},
             {"name": "🏢 ISP", "value": (g.get("isp") or "—") + (" ⚠️ VPN/host" if g.get("vpn") else ""), "inline": True},
         ]
         if ingame:
@@ -1201,7 +1224,7 @@ async def seclog_theft(app, ip, reason, key="", name="", ua="", acct="", discord
     _theft_seen[(ip, reason)] = now_t
     try:
         g = await geo_lookup(session, ip)
-        loc = ", ".join(x for x in (g.get("city"), g.get("region"), g.get("country")) if x) or "unknown"
+        loc = geo_text(g)
         hot = tries >= 4
         # Who the key belongs to: if a real customer's key was used, name + ping them. A stranger's
         # key maps to nobody — there is no "real name" to show for an IP, only location/ISP below.
@@ -1215,7 +1238,7 @@ async def seclog_theft(app, ip, reason, key="", name="", ua="", acct="", discord
             {"name": "🎮 In-game name", "value": name or "—", "inline": True},
             {"name": "🔁 Attempts (15m)", "value": str(tries) + (" — repeat offender" if hot else ""), "inline": True},
             {"name": "🌐 IP", "value": f"`{ip or '—'}`", "inline": True},
-            {"name": "📍 Location", "value": loc, "inline": True},
+            {"name": "📍 Approx. location (by IP)", "value": loc, "inline": True},
             {"name": "🏢 ISP", "value": (g.get("isp") or "—") + (" ⚠️ VPN/host" if g.get("vpn") else ""), "inline": True},
         ]
         if ua:
