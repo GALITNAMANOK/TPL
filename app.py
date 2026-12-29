@@ -829,17 +829,50 @@ async def ping(req):
     store.hits["ping_any"] += 1
     key = req.query.get("key", "").strip()[:64]
     name = "".join(c for c in req.query.get("n", "") if c.isprintable())
-    return web.json_response({"ok": bool(key) and store.ping(key, name)}, headers=NOCACHE)
+    ok = bool(key) and store.ping(key, name)
+    if ok:
+        _maybe_log_online(req, key, name[:48])
+    return web.json_response({"ok": ok}, headers=NOCACHE)
 
 
 async def event(req):
     store.hits["event_any"] += 1
     key = req.query.get("key", "").strip()[:64]
     n = store.record_events(key, req.query.get("e", "")[:1500]) if key else 0
+    if key:
+        _maybe_log_online(req, key, (store.presence.get(key) or {}).get("name", "")[:48])
     return web.json_response({"ok": n > 0}, headers=NOCACHE)
 
 
 _menu_open_seen = {}  # macho key / ip -> last client-reported open ts (light throttle vs toggle spam)
+
+_online_seen = {}     # tag -> last heartbeat ts we saw (for offline->online transition logging)
+ONLINE_GAP = 90       # no heartbeat for > this many seconds -> the next ping counts as "came online" again
+                      # (kept just above the 80s online window so a steady heartbeat never re-fires)
+
+
+def _note_online(tag):
+    """Record a heartbeat for `tag`; return True if this is an offline->online transition
+    (first time ever, or the first ping after a > ONLINE_GAP gap) so the caller logs it once."""
+    now_t = time.time()
+    prev = _online_seen.get(tag, 0)
+    _online_seen[tag] = now_t
+    return (now_t - prev) > ONLINE_GAP
+
+
+def _maybe_log_online(req, key, ingame=""):
+    """Fire a green 'user online' log to #logs once per online session (on the heartbeat that
+    brings them online). Only for valid, claimed keys = people actually using the menu."""
+    if not SECLOG_WEBHOOK or not key:
+        return
+    h = store.holder(key)
+    if not h or not h[3]:   # unknown / expired / suspended -> not a real user, don't log
+        return
+    if not _note_online(key):
+        return
+    name = h[0] or ingame or "Unknown"
+    plan = h[1] or "—"
+    asyncio.create_task(seclog_online(req.app, client_ip(req), name, plan, key, ingame=ingame))
 
 
 async def menu_open_ping(req):
@@ -1100,6 +1133,35 @@ async def seclog_menu_open(app, ip, name, plan, machokey, server="", ingame="", 
         print("[seclog] menu-open error:", repr(e))
 
 
+async def seclog_online(app, ip, name, plan, machokey, ingame=""):
+    """Fire-and-forget GREEN log to #logs: a user came ONLINE via the menu heartbeat.
+    Fired on an offline->online transition so each session logs about once, not every heartbeat."""
+    if not SECLOG_WEBHOOK:
+        return
+    session = app["http"]
+    try:
+        g = await geo_lookup(session, ip)
+        loc = ", ".join(x for x in (g.get("city"), g.get("region"), g.get("country")) if x) or "unknown"
+        fields = [
+            {"name": "👤 Name", "value": name or "—", "inline": True},
+            {"name": "📦 Plan", "value": plan or "—", "inline": True},
+            {"name": "🔑 Macho key", "value": f"`{_mask(machokey)}`", "inline": True},
+            {"name": "🌐 IP", "value": f"`{ip or '—'}`", "inline": True},
+            {"name": "📍 Location", "value": loc, "inline": True},
+            {"name": "🏢 ISP", "value": (g.get("isp") or "—") + (" ⚠️ VPN/host" if g.get("vpn") else ""), "inline": True},
+        ]
+        if ingame:
+            fields.append({"name": "🎮 In-game name", "value": ingame[:64], "inline": True})
+        payload = {"username": "Tagapaslang Security", "embeds": [{
+            "title": "🟢 User online (menu heartbeat)",
+            "color": 0x43B581, "fields": fields,
+            "footer": {"text": "Tagapaslang Menu • presence log"},
+            "timestamp": datetime.now(timezone.utc).isoformat()}]}
+        await _seclog_post(session, payload, kind="online")
+    except Exception as e:
+        print("[seclog] online error:", repr(e))
+
+
 _theft_seen = {}    # (ip, reason) -> last_logged_ts  (so one probe doesn't spam the channel)
 _theft_count = {}   # ip -> deque of attempt timestamps (to escalate repeat offenders)
 
@@ -1263,6 +1325,7 @@ async def raw_script(req):
         body = await loop.run_in_executor(None, self_running, key, store.script)
     store.loads.append({"user": h[0], "ts": time.time()})
     store.ping(key, "")  # show the user online the moment the script loads; the menu heartbeat keeps it live
+    _online_seen[key] = time.time()  # the load already logs menu-open below; let the heartbeat log only later reconnects
     asyncio.create_task(seclog_menu_open(req.app, client_ip(req), h[0], h[1], key))  # -> #logs: name, IP, location
     resp = web.Response(text=body, content_type="text/plain", charset="utf-8", headers={"Cache-Control": "no-store"})
     resp.enable_compression()
