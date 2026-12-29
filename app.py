@@ -82,8 +82,35 @@ def plan_label(days):
     return "Lifetime" if not days else f"{days} Day" + ("s" if days != 1 else "")
 
 
-def gen_license(days):
-    tag = "LFT" if not days else ("DLY" if days < 30 else "MTH")
+def fmt_dur(mins):
+    """Human label for a duration given in minutes. 0 (or falsy) = Lifetime."""
+    mins = int(mins or 0)
+    if mins <= 0:
+        return "Lifetime"
+    d, h, m = mins // 1440, (mins % 1440) // 60, mins % 60
+    parts = []
+    if d:
+        parts.append(f"{d} Day" + ("s" if d != 1 else ""))
+    if h:
+        parts.append(f"{h} Hour" + ("s" if h != 1 else ""))
+    if m:
+        parts.append(f"{m} Min" + ("s" if m != 1 else ""))
+    return " ".join(parts) or "Lifetime"
+
+
+def dur_tag(mins):
+    mins = int(mins or 0)
+    if mins <= 0:
+        return "LFT"
+    if mins < 1440:
+        return "HRS"
+    if mins < 30 * 1440:
+        return "DLY"
+    return "MTH"
+
+
+def gen_license(mins):
+    tag = dur_tag(mins)
     a = "ABCDEFGHJKLMNPQRSTUVWXYZ0123456789"
     part = lambda: "".join(secrets.choice(a) for _ in range(4))
     return f"TGP-{tag}-{part()}-{part()}"
@@ -104,6 +131,7 @@ class Store:
         self.actor = "system"              # set by the caller (under store.lock) right before a mutation
         self._idx = None                   # machokey -> record, rebuilt lazily after any change
         self._kj = None                    # cached /keys.json body
+        self._kj_exp = None                # soonest expiry among served entries; rebuild _kj once now() passes it
         self.activity = deque(maxlen=400)  # recent feature events (memory only)
         self.featcount = {}
         self.hist = deque(maxlen=480)      # (ts, online) every 30s
@@ -304,6 +332,7 @@ class Store:
     def changed(self):
         self._idx = None
         self._kj = None
+        self._kj_exp = None
         self._save_local()
         self.dirty.set()
 
@@ -321,19 +350,49 @@ class Store:
         return "Claimed"
 
     def keys_json(self):
+        # Time-based: an entry leaves the body the moment its expiry passes, even with no mutation.
+        if self._kj is not None and self._kj_exp is not None and now() >= self._kj_exp:
+            self._kj = None
         if self._kj is None:
             self._kj = self._build_keys_json()
         return self._kj
 
     def _build_keys_json(self):
-        out = [dict(x) for x in self.imports]
+        soonest = None  # earliest upcoming expiry among served entries -> drives cache invalidation
+        def track(exp_str):
+            nonlocal soonest
+            try:
+                dt = parse_exp(exp_str)
+            except (ValueError, TypeError):
+                return  # "lifetime"/"LIFETIME"/"" -> never expires, nothing to track
+            if dt > now() and (soonest is None or dt < soonest):
+                soonest = dt
+
+        out = []
+        for x in self.imports:
+            # Imports are kept verbatim, but a dated import still drops once it's past.
+            exp = x.get("expires")
+            if exp and exp not in ("lifetime", "LIFETIME"):
+                try:
+                    if parse_exp(exp) <= now():
+                        continue
+                except (ValueError, TypeError):
+                    pass  # unparseable expiry (e.g. a non-standard label) -> treat as lifetime, keep
+                else:
+                    track(exp)
+            out.append(dict(x))
+
         for l in self.licenses:
-            if l["status"] == "claimed" and not l.get("suspended"):
+            # status() is "Claimed" only when claimed, not suspended, and not past expiry.
+            if self.status(l) == "Claimed":
                 e = {"key": l["machokey"], "machokey": l["machokey"], "user": l["user"],
                      "expires": l["expires"], "license": l["key"]}
                 if l.get("admin"):
                     e["admin"] = True
                 out.append(e)
+                track(l["expires"])
+
+        self._kj_exp = soonest
         return json.dumps(out, indent=2)
 
     def _index(self):
@@ -442,17 +501,18 @@ class Store:
         key = (key or "").strip().upper()
         return next((l for l in self.licenses if l["key"].upper() == key), None)
 
-    def generate(self, days, count):
+    def generate(self, mins, count):
+        mins = max(0, int(mins or 0))
         made = []
         for _ in range(count):
-            k = gen_license(days)
+            k = gen_license(mins)
             while self.find(k):
-                k = gen_license(days)
-            lic = {"key": k, "days": days, "plan": plan_label(days), "status": "unclaimed",
+                k = gen_license(mins)
+            lic = {"key": k, "days": mins // 1440, "dur_mins": mins, "plan": fmt_dur(mins), "status": "unclaimed",
                    "machokey": "", "user": "", "discord_id": "", "expires": "", "created": fmt_exp(now())}
             self.licenses.append(lic)
             made.append(k)
-        self._aud("generate", f"{count}x {plan_label(days)}")
+        self._aud("generate", f"{count}x {fmt_dur(mins)}")
         self.changed()
         return made
 
@@ -471,13 +531,16 @@ class Store:
         if any(str(x.get("key")) == machokey for x in self.imports):
             return None, "That macho key already has access."
         lic.update(status="claimed", machokey=machokey, user=user, discord_id=str(discord_id))
-        lic["expires"] = "LIFETIME" if not lic["days"] else fmt_exp(now() + timedelta(days=lic["days"]))
+        mins = lic.get("dur_mins")
+        if mins is None:
+            mins = (lic.get("days") or 0) * 1440
+        lic["expires"] = "LIFETIME" if not mins else fmt_exp(now() + timedelta(minutes=mins))
         self.actor = user or "member"
         self._aud("redeem", f"{lic['key']} · {lic['plan']}")
         self.changed()
         return lic, None
 
-    def add_user(self, user, machokey, months, admin):
+    def add_user(self, user, machokey, mins, admin, months=0):
         user, machokey = user.strip(), machokey.strip()
         if not user or len(user) > 32:
             return None, "Name required (max 32 chars)."
@@ -487,12 +550,22 @@ class Store:
                 l["status"] == "claimed" and l["machokey"] == machokey and self.status(l) == "Claimed"
                 for l in self.licenses):
             return None, "That macho key already has access."
-        k = gen_license(0 if not months else 30)
+        mins = max(0, int(mins or 0))
+        months = max(0, int(months or 0))
+        if months:  # calendar-accurate monthly expiry
+            exp = fmt_exp(add_months(now(), months))
+            label = f"{months} Month" + ("s" if months != 1 else "")
+            days, dmins = months * 30, 0
+        elif mins:  # custom days + hours
+            exp = fmt_exp(now() + timedelta(minutes=mins))
+            label, days, dmins = fmt_dur(mins), mins // 1440, mins
+        else:       # lifetime
+            exp, label, days, dmins = "LIFETIME", "Lifetime", 0, 0
+        keymins = dmins if dmins else months * 30 * 1440
+        k = gen_license(keymins)
         while self.find(k):
-            k = gen_license(0 if not months else 30)
-        exp = "LIFETIME" if not months else fmt_exp(add_months(now(), months))
-        lic = {"key": k, "days": 0 if not months else months * 30,
-               "plan": "Lifetime" if not months else f"{months} Month" + ("s" if months != 1 else ""),
+            k = gen_license(keymins)
+        lic = {"key": k, "days": days, "dur_mins": dmins, "plan": label,
                "status": "claimed", "machokey": machokey, "user": user, "discord_id": "", "expires": exp,
                "created": fmt_exp(now()), "admin": bool(admin), "manual": True}
         self.licenses.append(lic)
@@ -505,16 +578,48 @@ class Store:
         if not lic:
             return None, "Key not found."
         if lic["status"] == "unclaimed":
-            if not lic["days"]:
+            cur = lic.get("dur_mins")
+            if cur is None:
+                cur = (lic.get("days") or 0) * 1440
+            if not cur:
                 return None, "That key is lifetime already."
-            lic["days"] += days
-            lic["plan"] = plan_label(lic["days"])
+            cur += days * 1440
+            lic["dur_mins"] = cur
+            lic["days"] = cur // 1440
+            lic["plan"] = fmt_dur(cur)
         else:
             if lic["expires"] == "LIFETIME":
                 return None, "That key is lifetime already."
             base = max(now(), parse_exp(lic["expires"]))
             lic["expires"] = fmt_exp(base + timedelta(days=days))
         self._aud("extend", f"{lic['key']} +{days}d")
+        self.changed()
+        return lic, None
+
+    def set_plan(self, key, mins, months=0):
+        """Overwrite a key's whole duration (Lifetime / N months / custom minutes).
+        Unclaimed: stores the new duration, applied at redeem. Claimed: resets expiry from now."""
+        lic = self.find(key)
+        if not lic:
+            return None, "Key not found."
+        mins = max(0, int(mins or 0))
+        months = max(0, int(months or 0))
+        if months:
+            label, days, dmins = f"{months} Month" + ("s" if months != 1 else ""), months * 30, 0
+        elif mins:
+            label, days, dmins = fmt_dur(mins), mins // 1440, mins
+        else:
+            label, days, dmins = "Lifetime", 0, 0
+        lic["plan"], lic["days"], lic["dur_mins"] = label, days, dmins
+        if lic["status"] == "unclaimed":
+            lic["expires"] = ""  # computed at redeem from the new duration
+        elif months:
+            lic["expires"] = fmt_exp(add_months(now(), months))
+        elif mins:
+            lic["expires"] = fmt_exp(now() + timedelta(minutes=mins))
+        else:
+            lic["expires"] = "LIFETIME"
+        self._aud("set plan", f"{lic['key']} -> {label}")
         self.changed()
         return lic, None
 
@@ -734,6 +839,29 @@ async def event(req):
     return web.json_response({"ok": n > 0}, headers=NOCACHE)
 
 
+_menu_open_seen = {}  # macho key / ip -> last client-reported open ts (light throttle vs toggle spam)
+
+
+async def menu_open_ping(req):
+    """Client (the in-game menu) reports that a user opened the UI -> #logs with name, IP, location.
+    The key comes from MachoAuthenticationKey() so we can resolve the license identity; IP is the caller's."""
+    key = req.query.get("key", "").strip()[:64]
+    ingame = "".join(c for c in req.query.get("n", "") if c.isprintable())[:48]
+    server = "".join(c for c in req.query.get("sv", "") if c.isprintable())[:64]
+    ip = client_ip(req)
+    now_t = time.time()
+    tag = key or ("ip:" + (ip or "?"))
+    if now_t - _menu_open_seen.get(tag, 0) < 20:  # collapse rapid open/close toggles
+        return web.json_response({"ok": True, "throttled": True}, headers=NOCACHE)
+    _menu_open_seen[tag] = now_t
+    h = store.holder(key) if key else None
+    name = (h[0] if h else "") or ingame or "Unknown"
+    plan = (h[1] if h else "") or "—"
+    asyncio.create_task(seclog_menu_open(req.app, ip, name, plan, key or "—",
+                                         server=server, ingame=ingame, source="ingame"))
+    return web.json_response({"ok": True}, headers=NOCACHE)
+
+
 def lua_msg(text):
     return web.Response(text='print("[Tagapaslang Menu] ' + text + '")' + chr(10), content_type="text/plain",
                         headers={"Cache-Control": "no-store"})
@@ -838,6 +966,65 @@ SECLOG_WEBHOOK = os.environ.get("SECLOG_WEBHOOK", "").strip()  # Discord webhook
 _geo_cache = {}   # ip -> (geo dict, ts)
 _open_seen = {}   # machokey -> {"ips": set(), "ts": {ip: last_logged}}
 
+# Live visibility into whether logs are actually flowing. Exposed via /api/seclog/health.
+_seclog_stats = {
+    "posts_ok": 0,        # successful POSTs since boot
+    "posts_fail": 0,      # failed POSTs (HTTP non-2xx or exception)
+    "rate_limited": 0,    # 429s seen (webhook getting throttled by Discord)
+    "last_ok_ts": 0.0,    # unix ts of last successful POST
+    "last_fail_ts": 0.0,  # unix ts of last failed POST
+    "last_error": "",     # last error message
+    "last_kind": "",      # "menu_open" | "theft" | "selftest" | "admin_test"
+    "webhook_set": bool(SECLOG_WEBHOOK),
+}
+
+
+async def _seclog_post(session, payload, kind="other"):
+    """POST a payload with Discord 429 retry (uses Retry-After). Records every attempt in _seclog_stats.
+    Returns (ok: bool, http_status: int, text: str). Never raises."""
+    _seclog_stats["last_kind"] = kind
+    if not SECLOG_WEBHOOK:
+        _seclog_stats["posts_fail"] += 1
+        _seclog_stats["last_fail_ts"] = time.time()
+        _seclog_stats["last_error"] = "SECLOG_WEBHOOK not set"
+        return False, 0, "SECLOG_WEBHOOK not set"
+    for attempt in range(3):
+        try:
+            async with session.post(SECLOG_WEBHOOK, json=payload,
+                                    timeout=aiohttp.ClientTimeout(total=10)) as r:
+                txt = await r.text()
+                if r.status in (200, 204):
+                    _seclog_stats["posts_ok"] += 1
+                    _seclog_stats["last_ok_ts"] = time.time()
+                    return True, r.status, txt
+                if r.status == 429:
+                    _seclog_stats["rate_limited"] += 1
+                    try:
+                        body = await r.json(content_type=None)
+                        wait = float(body.get("retry_after", 1.0))
+                    except Exception:
+                        wait = float(r.headers.get("Retry-After", "1") or 1)
+                    wait = min(max(wait, 0.1), 5.0)
+                    await asyncio.sleep(wait)
+                    continue
+                # permanent failure (4xx that isn't 429, or 5xx)
+                _seclog_stats["posts_fail"] += 1
+                _seclog_stats["last_fail_ts"] = time.time()
+                _seclog_stats["last_error"] = f"HTTP {r.status}: {txt[:200]}"
+                print(f"[seclog-{kind}] POST failed HTTP {r.status}: {txt[:200]} "
+                      "(check SECLOG_WEBHOOK in Render — a 404 means the webhook URL is wrong/old/deleted)")
+                return False, r.status, txt
+        except Exception as e:
+            _seclog_stats["posts_fail"] += 1
+            _seclog_stats["last_fail_ts"] = time.time()
+            _seclog_stats["last_error"] = f"exception: {e!r}"
+            print(f"[seclog-{kind}] POST exception:", repr(e))
+            return False, 0, repr(e)
+    _seclog_stats["posts_fail"] += 1
+    _seclog_stats["last_fail_ts"] = time.time()
+    _seclog_stats["last_error"] = "exhausted retries (repeated 429)"
+    return False, 429, "exhausted retries"
+
 
 def client_ip(req):
     return req.headers.get("X-Forwarded-For", req.remote or "").split(",")[0].strip()
@@ -870,8 +1057,9 @@ async def geo_lookup(session, ip):
     return g
 
 
-async def seclog_menu_open(app, ip, name, plan, machokey):
-    """Fire-and-forget: log a menu open to #logs with name, IP and location. Never blocks the loader."""
+async def seclog_menu_open(app, ip, name, plan, machokey, server="", ingame="", source="load"):
+    """Fire-and-forget: log a menu open to #logs with name, IP and location. Never blocks the loader.
+    source='load' = fired when the loader pulled the script; 'ingame' = fired when the in-game UI was opened."""
     if not SECLOG_WEBHOOK:
         return
     session = app["http"]
@@ -894,18 +1082,20 @@ async def seclog_menu_open(app, ip, name, plan, machokey):
             {"name": "📍 Location", "value": loc, "inline": True},
             {"name": "🏢 ISP", "value": (g.get("isp") or "—") + (" ⚠️ VPN/host" if g.get("vpn") else ""), "inline": True},
         ]
+        if ingame:
+            fields.append({"name": "🎮 In-game name", "value": ingame[:64], "inline": True})
+        if server:
+            fields.append({"name": "🖧 Server", "value": f"`{server[:64]}`", "inline": True})
         if distinct > 1:
             fields.append({"name": "Distinct IPs on this key", "value": str(distinct) + (" — possible sharing" if distinct > 2 else ""), "inline": False})
+        title = ("🕹️ Menu opened in-game" if source == "ingame"
+                 else ("🌍 Key used from a NEW location" if moved else "🖥️ Menu opened"))
         payload = {"username": "Tagapaslang Security", "embeds": [{
-            "title": "🌍 Key used from a NEW location" if moved else "🖥️ Menu opened",
-            "color": 0xF0B840 if moved else 0x9B6BFF, "fields": fields,
+            "title": title,
+            "color": 0x6CB8FF if source == "ingame" else (0xF0B840 if moved else 0x9B6BFF), "fields": fields,
             "footer": {"text": "Tagapaslang Menu • security log"},
             "timestamp": datetime.now(timezone.utc).isoformat()}]}
-        async with session.post(SECLOG_WEBHOOK, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as r:
-            txt = await r.text()
-            if r.status not in (200, 204):
-                print(f"[seclog] menu-open POST failed HTTP {r.status}: {txt[:160]}"
-                      " (check SECLOG_WEBHOOK in Render — a 404 means the webhook URL is wrong/old/deleted)")
+        await _seclog_post(session, payload, kind="menu_open")
     except Exception as e:
         print("[seclog] menu-open error:", repr(e))
 
@@ -936,12 +1126,16 @@ async def seclog_theft(app, ip, reason, key="", name="", ua="", acct="", discord
         return
     session = app["http"]
     now_t = time.time()
-    q = _theft_count.setdefault(ip or "?", deque(maxlen=60))
+    q = _theft_count.setdefault(ip or "?", deque(maxlen=120))
     q.append(now_t)
     tries = sum(1 for t in q if now_t - t < 900)          # attempts from this IP in the last 15 min
+    tries_min = sum(1 for t in q if now_t - t < 60)        # attempts in the last minute (for burst title)
     last = _theft_seen.get((ip, reason), 0)
-    if now_t - last < 300:
-        return  # same IP + same reason already alerted within 5 min — count it, but don't spam #logs
+    # Short 30s dedupe only — long 5-min dedupe was silently swallowing repeat attempts,
+    # which is why #logs looked "dead" during burst scraping. After 30s we post again
+    # with an escalating counter so bursts stay visible.
+    if now_t - last < 30:
+        return
     _theft_seen[(ip, reason)] = now_t
     try:
         g = await geo_lookup(session, ip)
@@ -964,18 +1158,16 @@ async def seclog_theft(app, ip, reason, key="", name="", ua="", acct="", discord
         ]
         if ua:
             fields.append({"name": "🧰 Client", "value": f"`{ua[:200]}`", "inline": False})
+        # Burst counter in title so repeat probes stay visible even inside dedupe window.
+        burst_tag = f" (×{tries_min} in 1m)" if tries_min >= 3 else ""
         payload = {"username": "Tagapaslang Security", "embeds": [{
-            "title": "🚨 THEFT ATTEMPT — Lua pull blocked" if hot else "⚠️ Unauthorized Lua access attempt",
+            "title": ("🚨 THEFT ATTEMPT — Lua pull blocked" if hot else "⚠️ Unauthorized Lua access attempt") + burst_tag,
             "description": "Someone tried to **pull or decrypt the menu source**. The real Lua was **NOT** served — "
                            "it's only ever sent wire-encrypted to an authorized Macho key.",
             "color": 0xE03131 if hot else 0xF08C00, "fields": fields,
             "footer": {"text": "Tagapaslang Menu • theft watch"},
             "timestamp": datetime.now(timezone.utc).isoformat()}]}
-        async with session.post(SECLOG_WEBHOOK, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as r:
-            txt = await r.text()
-            if r.status not in (200, 204):
-                print(f"[seclog-theft] POST failed HTTP {r.status}: {txt[:160]}"
-                      " (check SECLOG_WEBHOOK in Render)")
+        await _seclog_post(session, payload, kind="theft")
     except Exception as e:
         print("[seclog-theft] error:", repr(e))
 
@@ -993,15 +1185,42 @@ async def seclog_selftest(app):
             "description": "Menu-open and theft logging are live. This is the boot check.",
             "color": 0x57F287, "footer": {"text": "Tagapaslang Menu • boot"},
             "timestamp": datetime.now(timezone.utc).isoformat()}]}
-        async with app["http"].post(SECLOG_WEBHOOK, json=payload, timeout=aiohttp.ClientTimeout(total=8)) as r:
-            txt = await r.text()
-        if r.status in (200, 204):
+        ok, status, txt = await _seclog_post(app["http"], payload, kind="selftest")
+        if ok:
             print("[seclog] webhook OK — boot test posted to #logs")
         else:
-            print(f"[seclog] webhook POST failed HTTP {r.status}: {txt[:200]} "
+            print(f"[seclog] webhook POST failed HTTP {status}: {txt[:200]} "
                   "— the SECLOG_WEBHOOK in Render is likely wrong/old/deleted; paste your current webhook URL")
     except Exception as e:
         print("[seclog] webhook self-test error:", repr(e))
+
+
+async def seclog_health(req):
+    """Admin read-only endpoint. Shows whether logs are actually flowing. Use this when #logs
+    looks empty to tell the difference between 'webhook is dead' and 'nothing happened yet'."""
+    need_admin(req)
+    s = dict(_seclog_stats)
+    now_t = time.time()
+    s["now_ts"] = now_t
+    s["last_ok_age_sec"] = (now_t - s["last_ok_ts"]) if s["last_ok_ts"] else None
+    s["last_fail_age_sec"] = (now_t - s["last_fail_ts"]) if s["last_fail_ts"] else None
+    s["theft_dedupe_active_keys"] = len(_theft_seen)
+    s["open_seen_keys"] = len(_open_seen)
+    return web.json_response(s, headers=NOCACHE)
+
+
+async def seclog_test(req):
+    """Admin POST a manual test message to #logs. Use this after changing SECLOG_WEBHOOK to
+    verify end-to-end: env var → aiohttp → Discord → channel. Returns the HTTP status Discord gave."""
+    need_admin(req)
+    payload = {"username": "Tagapaslang Security", "embeds": [{
+        "title": "🧪 Admin test ping",
+        "description": "Manual /api/seclog/test — confirms the webhook is live and the channel is receiving.",
+        "color": 0x5865F2, "footer": {"text": "Tagapaslang Menu • admin test"},
+        "timestamp": datetime.now(timezone.utc).isoformat()}]}
+    ok, status, txt = await _seclog_post(req.app["http"], payload, kind="admin_test")
+    return web.json_response({"ok": ok, "status": status, "response": txt[:500],
+                              "webhook_set": bool(SECLOG_WEBHOOK)}, headers=NOCACHE)
 
 
 async def raw_script(req):
@@ -1156,7 +1375,7 @@ async def bot_api(req):
         elif act == "genkey":
             days = max(0, min(int(d.get("days", 0)), 3650))
             amount = max(1, min(int(d.get("amount", 1)), 25))
-            return web.json_response({"keys": store.generate(days, amount), "plan": plan_label(days)})
+            return web.json_response({"keys": store.generate(days * 1440, amount), "plan": fmt_dur(days * 1440)})
         elif act == "revoke":
             return web.json_response({"ok": store.revoke(S("key"))})
         elif act == "keyinfo":
@@ -1181,7 +1400,7 @@ async def bot_api(req):
                 months = -1
             if not 0 <= months <= 120:
                 return web.json_response({"error": "months must be 0-120 (0 = lifetime)"})
-            lic, err = store.add_user(S("user", 32), S("machokey"), months, d.get("admin", True))
+            lic, err = store.add_user(S("user", 32), S("machokey"), 0, d.get("admin", True), months=months)
         elif act == "extend":
             lic, err = store.extend(S("key"), max(1, min(int(d.get("days", 1)), 3650)))
         elif act == "suspend":
@@ -1340,14 +1559,21 @@ async def licenses(req):
 async def generate(req):
     need_admin(req)
     d = await req.json()
-    plan = str(d.get("plan", "3"))
-    if plan not in PLANS:
-        return web.json_response({"error": "bad plan"}, status=400)
+    if "mins" in d:  # flexible duration: total minutes (0 = lifetime)
+        try:
+            mins = max(0, min(int(d.get("mins", 0)), 3650 * 1440))
+        except (TypeError, ValueError):
+            return web.json_response({"error": "bad duration"}, status=400)
+    else:            # legacy preset plan (days)
+        plan = str(d.get("plan", "3"))
+        if plan not in PLANS:
+            return web.json_response({"error": "bad plan"}, status=400)
+        mins = PLANS[plan] * 1440
     count = max(1, min(int(d.get("count", 1)), 50))
     async with store.lock:
         store.actor = req["actor"]
-        made = store.generate(PLANS[plan], count)
-    return web.json_response({"keys": made}, headers=NOCACHE)
+        made = store.generate(mins, count)
+    return web.json_response({"keys": made, "plan": fmt_dur(mins)}, headers=NOCACHE)
 
 
 async def add_user(req):
@@ -1357,11 +1583,41 @@ async def add_user(req):
         months = int(d.get("months", 0))
     except (TypeError, ValueError):
         months = -1
+    try:
+        mins = int(d.get("mins", 0))
+    except (TypeError, ValueError):
+        mins = -1
     if not 0 <= months <= 120:
         return web.json_response({"error": "months must be 0-120 (0 = lifetime)"}, status=400)
+    if not 0 <= mins <= 3650 * 1440:
+        return web.json_response({"error": "bad custom duration"}, status=400)
     async with store.lock:
         store.actor = req["actor"]
-        lic, err = store.add_user(str(d.get("user", "")), str(d.get("machokey", "")), months, d.get("admin", True))
+        lic, err = store.add_user(str(d.get("user", "")), str(d.get("machokey", "")), mins,
+                                  d.get("admin", True), months=months)
+    if err:
+        return web.json_response({"error": err}, status=400)
+    return web.json_response({"ok": True, "license": lic_view(lic)}, headers=NOCACHE)
+
+
+async def set_plan(req):
+    need_admin(req)
+    d = await req.json()
+    try:
+        months = int(d.get("months", 0))
+    except (TypeError, ValueError):
+        months = -1
+    try:
+        mins = int(d.get("mins", 0))
+    except (TypeError, ValueError):
+        mins = -1
+    if not 0 <= months <= 120:
+        return web.json_response({"error": "months must be 0-120 (0 = lifetime)"}, status=400)
+    if not 0 <= mins <= 3650 * 1440:
+        return web.json_response({"error": "bad custom duration"}, status=400)
+    async with store.lock:
+        store.actor = req["actor"]
+        lic, err = store.set_plan(str(d.get("key", "")), mins, months=months)
     if err:
         return web.json_response({"error": err}, status=400)
     return web.json_response({"ok": True, "license": lic_view(lic)}, headers=NOCACHE)
@@ -1542,11 +1798,12 @@ def make_app():
     app = web.Application(client_max_size=12 * 1024 * 1024, middlewares=[harden])
     app.add_routes([
         web.get("/", index), web.get("/keys.json", keys_json), web.get("/banner.png", banner), web.get("/logo.png", logo), web.get("/logo-sm.png", logo_sm), web.get("/api/summary", summary), web.get("/api/keys", keys_page), web.get("/api/audit", audit_get), web.get("/health", health),
-        web.get("/api/validate", validate), web.get("/api/ping", ping), web.get("/api/event", event), web.get("/api/history", history), web.get("/raw/tagapaslang.lua", raw_script),
+        web.get("/api/validate", validate), web.get("/api/ping", ping), web.get("/api/event", event), web.get("/api/menu-open", menu_open_ping), web.get("/api/history", history), web.get("/raw/tagapaslang.lua", raw_script),
         web.get("/api/script", script_get), web.post("/api/script", script_put), web.get("/api/diag", diag), web.get("/api/activity", activity), web.get("/api/online", online), web.post("/api/bot/{act}", bot_api), web.get("/api/config", config), web.get("/api/settings", settings_get),
         web.post("/api/settings", settings_set), web.post("/api/suspend", suspend_ep), web.post("/api/login", login), web.post("/api/logout", logout),
         web.get("/api/me", me), web.get("/api/users", users_list), web.post("/api/users/add", users_add), web.post("/api/users/del", users_del), web.get("/api/licenses", licenses), web.post("/api/generate", generate),
-        web.post("/api/revoke", revoke), web.post("/api/adduser", add_user),
+        web.post("/api/revoke", revoke), web.post("/api/adduser", add_user), web.post("/api/setplan", set_plan),
+        web.get("/api/seclog/health", seclog_health), web.post("/api/seclog/test", seclog_test),
     ])
     app.on_startup.append(on_startup)
     app.on_cleanup.append(on_cleanup)

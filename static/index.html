@@ -185,6 +185,16 @@ textarea:focus{border-color:var(--a2);box-shadow:0 0 0 3px rgba(155,107,255,.16)
 .modalbg.on{display:grid}
 .modal{width:min(410px,92vw);padding:22px;border-radius:20px;background:linear-gradient(180deg,#11111a,#0a0a0f);border:1px solid var(--line2);box-shadow:0 30px 80px rgba(0,0,0,.6);animation:in .15s ease}
 .modal h3{margin:0 0 6px;font-size:16px}
+.modal .seg{display:flex;gap:4px;padding:4px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;margin-bottom:12px}
+.modal .seg button{flex:1;padding:8px 6px;border:1px solid transparent;background:transparent;border-radius:9px;color:var(--mut);font-size:12px;font-weight:600;transition:.15s}
+.modal .seg button:hover{color:var(--txt);background:rgba(255,255,255,.04)}
+.modal .seg button.on{color:#fff;background:linear-gradient(135deg,rgba(255,91,209,.2),rgba(155,107,255,.24));border-color:rgba(155,107,255,.42)}
+.modal .durfields{display:flex;gap:8px;margin-bottom:10px}
+.modal .durfields[hidden]{display:none}
+.modal .durfield{flex:1}
+.modal .durfield label{display:block;font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--mut);margin:0 0 4px}
+.modal .durfield input{width:100%}
+.modal .durhint{font-size:11.5px;color:#c3a6ff;font-weight:500;margin:0 0 16px;min-height:16px}
 .modal p{margin:0 0 18px;color:var(--mut);word-break:break-word}
 .more{display:block;margin:14px auto 0}
 .mt{margin-top:16px}
@@ -326,6 +336,21 @@ textarea:focus{border-color:var(--a2);box-shadow:0 0 0 3px rgba(155,107,255,.16)
 [data-page="keys"] .ahead .ico svg{width:17px;height:17px}
 [data-page="keys"] .ahead h2{margin:0}
 [data-page="keys"] .ah-sub{font-size:11px;color:var(--dim);margin-top:2px}
+[data-page="keys"] .seg{display:flex;gap:4px;padding:4px;background:var(--panel2);border:1px solid var(--line);border-radius:12px;margin-bottom:12px}
+[data-page="keys"] .seg button{flex:1;padding:8px 6px;border:1px solid transparent;background:transparent;border-radius:9px;color:var(--mut);font-size:12px;font-weight:600;transition:.15s}
+[data-page="keys"] .seg button:hover{color:var(--txt);background:rgba(255,255,255,.04)}
+[data-page="keys"] .seg button.on{color:#fff;background:linear-gradient(135deg,rgba(255,91,209,.2),rgba(155,107,255,.24));border-color:rgba(155,107,255,.42);box-shadow:0 2px 12px -5px rgba(123,77,255,.65)}
+[data-page="keys"] .durbody{display:flex;flex-direction:column}
+[data-page="keys"] .durfields{display:flex;gap:8px;margin-bottom:10px}
+[data-page="keys"] .durfields[hidden]{display:none}
+[data-page="keys"] .durfield{flex:1}
+[data-page="keys"] .durfield label{display:block;font-size:10px;letter-spacing:.1em;text-transform:uppercase;color:var(--mut);margin:0 0 4px}
+[data-page="keys"] .durfield input{width:100%}
+[data-page="keys"] .chiprow{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:10px}
+[data-page="keys"] .dchip{font-size:11px;padding:4px 11px;border-radius:99px;border:1px solid var(--line2);background:var(--panel2);color:var(--mut);cursor:pointer;transition:.15s;user-select:none}
+[data-page="keys"] .dchip:hover{border-color:var(--a2);color:var(--txt);transform:translateY(-1px)}
+[data-page="keys"] .durhint{font-size:11.5px;color:#c3a6ff;font-weight:500;margin:0 0 12px;min-height:16px;display:flex;align-items:center;gap:6px}
+[data-page="keys"] .durhint svg{width:13px;height:13px;flex:none;opacity:.8}
 [data-page="keys"] #gout{min-height:58px;border:1.5px dashed #33334a;border-radius:14px;background:rgba(155,107,255,.04);color:var(--mut);line-height:1.7;transition:border-color .15s,background .15s}
 [data-page="keys"] #gout:hover{border-color:#9b6bff;background:rgba(155,107,255,.08)}
 /* license card as one panel */
@@ -473,18 +498,53 @@ textarea:focus{border-color:var(--a2);box-shadow:0 0 0 3px rgba(155,107,255,.16)
       <div class="kwrap">
         <div class="krail">
           <div class="card actcard">
-            <div class="ahead"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M13 2 4.5 13H11l-1 9 8.5-11H12l1-9z"/></svg></span><div><h2>Generate keys</h2><div class="ah-sub">Create license keys by plan</div></div></div>
-            <div class="row"><select id="plan"><option value="1">1 Day</option><option value="3" selected>3 Days</option><option value="7">7 Days</option><option value="15">15 Days</option><option value="30">30 Days</option><option value="lifetime">Lifetime</option></select>
-            <select id="count"><option value="1">1 key</option><option value="5">5 keys</option><option value="10">10 keys</option><option value="25">25 keys</option></select>
+            <div class="ahead"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round"><path d="M13 2 4.5 13H11l-1 9 8.5-11H12l1-9z"/></svg></span><div><h2>Generate keys</h2><div class="ah-sub">Choose how long each key lasts</div></div></div>
+            <div class="seg" id="genSeg">
+              <button type="button" data-m="lifetime">Lifetime</button>
+              <button type="button" data-m="monthly">Monthly</button>
+              <button type="button" data-m="custom" class="on">Custom</button>
+            </div>
+            <div class="durbody">
+              <div class="durfields" data-mode="monthly" hidden>
+                <div class="durfield"><label>Months</label><input id="genMonths" type="number" min="1" max="120" value="1"></div>
+              </div>
+              <div class="durfields" data-mode="custom">
+                <div class="durfield"><label>Days</label><input id="genDays" type="number" min="0" max="3650" value="3"></div>
+                <div class="durfield"><label>Hours</label><input id="genHours" type="number" min="0" max="23" value="0"></div>
+              </div>
+            </div>
+            <div class="chiprow" id="genChips">
+              <span class="dchip" data-d="1" data-h="0">1 day</span>
+              <span class="dchip" data-d="7" data-h="0">7 days</span>
+              <span class="dchip" data-d="30" data-h="0">30 days</span>
+              <span class="dchip" data-d="0" data-h="12">12 hours</span>
+              <span class="dchip" data-d="0" data-h="1">1 hour</span>
+            </div>
+            <div class="durhint" id="genHint"></div>
+            <div class="row"><select id="count"><option value="1">1 key</option><option value="5">5 keys</option><option value="10">10 keys</option><option value="25">25 keys</option></select>
             <button class="btn-pri" id="gen">⚡ Generate</button></div>
             <label class="lb" style="margin-top:14px">Generated (click to copy)</label>
             <div class="box click" id="gout" title="Click to copy">—</div>
           </div>
           <div class="card actcard">
-            <div class="ahead"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7 1.5 0 2.9.4 4.1 1.1M19 8v6M16 11h6"/></svg></span><div><h2>Add user</h2><div class="ah-sub">Grant manual access</div></div></div>
+            <div class="ahead"><span class="ico"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="9" cy="8" r="4"/><path d="M2 21c0-4 3-7 7-7 1.5 0 2.9.4 4.1 1.1M19 8v6M16 11h6"/></svg></span><div><h2>Add user</h2><div class="ah-sub">Grant manual access instantly</div></div></div>
             <div class="row"><input class="grow" id="auName" placeholder="Name"><input class="grow" id="auKey" placeholder="Macho key"></div>
-            <div class="row" style="margin-top:10px"><input id="auMonths" type="number" min="0" max="120" value="1" style="width:92px" title="0 = lifetime"><span class="sub">months (0 = lifetime)</span>
-            <select id="auAdmin"><option value="1" selected>admin: true</option><option value="0">admin: false</option></select>
+            <div class="seg" id="auSeg" style="margin-top:12px">
+              <button type="button" data-m="lifetime">Lifetime</button>
+              <button type="button" data-m="monthly" class="on">Monthly</button>
+              <button type="button" data-m="custom">Custom</button>
+            </div>
+            <div class="durbody">
+              <div class="durfields" data-mode="monthly">
+                <div class="durfield"><label>Months</label><input id="auMonths" type="number" min="1" max="120" value="1"></div>
+              </div>
+              <div class="durfields" data-mode="custom" hidden>
+                <div class="durfield"><label>Days</label><input id="auDays" type="number" min="0" max="3650" value="7"></div>
+                <div class="durfield"><label>Hours</label><input id="auHours" type="number" min="0" max="23" value="0"></div>
+              </div>
+            </div>
+            <div class="durhint" id="auHint"></div>
+            <div class="row"><select id="auAdmin"><option value="1" selected>admin: true</option><option value="0">admin: false</option></select>
             <button class="btn-pri" id="auGo" style="margin-left:auto">＋ Add user</button></div>
           </div>
         </div>
@@ -599,6 +659,21 @@ textarea:focus{border-color:var(--a2);box-shadow:0 0 0 3px rgba(155,107,255,.16)
   </div>
 </div>
 <div class="modalbg" id="mbg"><div class="modal"><h3 id="mT"></h3><p id="mP"></p><div class="row" style="justify-content:flex-end"><button id="mNo">Cancel</button><button class="btn-pri" id="mYes">Confirm</button></div></div></div>
+<div class="modalbg" id="epbg"><div class="modal">
+  <h3>Edit duration</h3>
+  <p id="epKey" class="sub" style="margin-bottom:14px"></p>
+  <div class="seg" id="epSeg">
+    <button type="button" data-m="lifetime">Lifetime</button>
+    <button type="button" data-m="monthly">Monthly</button>
+    <button type="button" data-m="custom">Custom</button>
+  </div>
+  <div class="durbody">
+    <div class="durfields" data-mode="monthly" hidden><div class="durfield"><label>Months</label><input id="epMonths" type="number" min="1" max="120" value="1"></div></div>
+    <div class="durfields" data-mode="custom" hidden><div class="durfield"><label>Days</label><input id="epDays" type="number" min="0" max="3650" value="7"></div><div class="durfield"><label>Hours</label><input id="epHours" type="number" min="0" max="23" value="0"></div></div>
+  </div>
+  <div class="durhint" id="epHint"></div>
+  <div class="row" style="justify-content:flex-end"><button id="epNo">Cancel</button><button class="btn-pri" id="epYes">Save duration</button></div>
+</div></div>
 <div class="modalbg" id="pal"><div class="modal pal" role="dialog" aria-label="Command palette"><input id="palIn" placeholder="Type a command…  (Esc to close)" autocomplete="off"><div id="palList"></div></div></div>
 <div id="toasts" role="status" aria-live="polite"></div>
 
@@ -837,6 +912,8 @@ function renderRows(){
     else{e.append(el('span','',l.expires==='LIFETIME'?'LIFETIME':l.expires));const tl=timeLeft(l.expires);if(tl)e.append(el('span','left',tl))}
     tr.append(e);
     const ac=el('td');ac.style.cssText='text-align:right;white-space:nowrap';
+    const ed=el('button','btn-sm','✎ Edit');ed.style.marginRight='6px';ed.title='Change this key\u2019s duration';
+    ed.onclick=()=>openEditPlan(l);ac.append(ed);
     if(l.status==='Claimed'||l.status==='Suspended'){
       const sp=el('button','btn-sm',l.status==='Suspended'?'Resume':'Suspend');sp.style.marginRight='6px';
       sp.onclick=async()=>{try{await api('/api/suspend',{key:l.key,flag:l.status!=='Suspended'});toast(l.status==='Suspended'?'Resumed':'Suspended');refresh(true)}catch(x){toast(x.message,'err')}};ac.append(sp)}
@@ -903,7 +980,38 @@ async function refresh(force){
 
 /* ---------- actions ---------- */
 $('ref').onclick=()=>{refresh(true);toast('Refreshed')};
-$('gen').onclick=async()=>{try{const j=await api('/api/generate',{plan:$('plan').value,count:+$('count').value});$('gout').textContent=j.keys.join('\n');toast(j.keys.length+' key(s) generated');refresh(true)}catch(e){toast(e.message,'err')}};
+/* ---------- duration picker (Lifetime / Monthly / Custom days+hours) ---------- */
+function fmtDurMins(mins){mins=+mins||0;if(mins<=0)return'Lifetime';
+  const d=Math.floor(mins/1440),h=Math.floor(mins%1440/60),m=mins%60,p=[];
+  if(d)p.push(d+' Day'+(d!=1?'s':''));if(h)p.push(h+' Hour'+(h!=1?'s':''));if(m)p.push(m+' Min'+(m!=1?'s':''));
+  return p.join(' ')||'Lifetime'}
+function durMode(seg){const b=seg.querySelector('button.on');return b?b.dataset.m:'lifetime'}
+const CLK='<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>';
+function setupDur(segId,hintFn){
+  const seg=$(segId),body=seg.parentElement.querySelector('.durbody'),hint=seg.parentElement.querySelector('.durhint');
+  function render(){const m=durMode(seg);
+    body.querySelectorAll('.durfields').forEach(f=>f.hidden=f.dataset.mode!==m);
+    hint.innerHTML=CLK+'<span>'+hintFn(m)+'</span>'}
+  seg.querySelectorAll('button').forEach(b=>b.onclick=()=>{seg.querySelectorAll('button').forEach(x=>x.classList.remove('on'));b.classList.add('on');render()});
+  body.querySelectorAll('input').forEach(i=>i.oninput=render);
+  render();return render}
+function genMins(){const m=durMode($('genSeg'));if(m==='lifetime')return 0;
+  if(m==='monthly')return(+$('genMonths').value||0)*30*1440;
+  return(+$('genDays').value||0)*1440+(+$('genHours').value||0)*60}
+const renderGen=setupDur('genSeg',m=>{if(m==='lifetime')return'Each key never expires';
+  const mins=genMins();if(!mins)return'Set a duration';
+  return'Each key lasts '+fmtDurMins(mins)+(m==='monthly'?' (~30 days/month)':'')});
+$('genChips').querySelectorAll('.dchip').forEach(c=>c.onclick=()=>{
+  $('genSeg').querySelectorAll('button').forEach(x=>x.classList.toggle('on',x.dataset.m==='custom'));
+  $('genDays').value=c.dataset.d;$('genHours').value=c.dataset.h;renderGen()});
+function auPayload(){const m=durMode($('auSeg'));
+  if(m==='monthly')return{months:+$('auMonths').value||0};
+  if(m==='custom')return{mins:(+$('auDays').value||0)*1440+(+$('auHours').value||0)*60};
+  return{months:0}}
+setupDur('auSeg',m=>{if(m==='lifetime')return'User never expires';
+  if(m==='monthly'){const n=+$('auMonths').value||0;return n?('Access for '+n+' month'+(n!=1?'s':'')):'Set months'}
+  const mins=(+$('auDays').value||0)*1440+(+$('auHours').value||0)*60;return mins?('Access for '+fmtDurMins(mins)):'Set days / hours'});
+$('gen').onclick=async()=>{try{const j=await api('/api/generate',{mins:genMins(),count:+$('count').value});$('gout').textContent=j.keys.join('\n');toast(j.keys.length+' key(s) · '+(j.plan||'generated'));refresh(true)}catch(e){toast(e.message,'err')}};
 $('gout').onclick=()=>{const t=$('gout').textContent;if(t!=='—')copy(t,'Keys copied')};
 $('epurl').textContent=location.origin+'/keys.json';
 let LOADER='';
@@ -966,7 +1074,29 @@ function renderExpiring(){
     const m=el('div');m.style.minWidth='0';m.append(el('div','nm',l.user||'—'),el('div','meta',l.key+' · '+l.plan));
     r.append(m,el('div','rt',timeLeft(l.expires)));box.append(r)});
 }
-$('auGo').onclick=async()=>{try{const j=await api('/api/adduser',{user:$('auName').value,machokey:$('auKey').value,months:+$('auMonths').value,admin:$('auAdmin').value==='1'});toast('Added '+j.license.user+' · '+j.license.plan);$('auName').value=$('auKey').value='';refresh(true)}catch(e){toast(e.message,'err')}};
+$('auGo').onclick=async()=>{try{const j=await api('/api/adduser',Object.assign({user:$('auName').value,machokey:$('auKey').value,admin:$('auAdmin').value==='1'},auPayload()));toast('Added '+j.license.user+' · '+j.license.plan);$('auName').value=$('auKey').value='';refresh(true)}catch(e){toast(e.message,'err')}};
+/* ---------- edit the duration of an existing key ---------- */
+const renderEp=setupDur('epSeg',m=>{if(m==='lifetime')return'Key will never expire';
+  if(m==='monthly'){const n=+$('epMonths').value||0;return n?('Lasts '+n+' month'+(n!=1?'s':'')+' from now'):'Set months'}
+  const mins=(+$('epDays').value||0)*1440+(+$('epHours').value||0)*60;return mins?('Lasts '+fmtDurMins(mins)+' from now'):'Set days / hours'});
+let epKey=null;
+function openEditPlan(l){epKey=l.key;$('epKey').textContent=l.key+' · currently '+l.plan;
+  let mode='custom';
+  if(l.plan==='Lifetime'||l.expires==='LIFETIME')mode='lifetime';
+  else if(/Month/i.test(l.plan))mode='monthly';
+  if(mode==='monthly')$('epMonths').value=parseInt(l.plan)||1;
+  else if(mode==='custom'){const mins=(l.dur_mins!=null)?l.dur_mins:((l.days||0)*1440);$('epDays').value=Math.floor(mins/1440);$('epHours').value=Math.floor(mins%1440/60)}
+  $('epSeg').querySelectorAll('button').forEach(x=>x.classList.toggle('on',x.dataset.m===mode));
+  renderEp();$('epbg').classList.add('on')}
+function epClose(){$('epbg').classList.remove('on')}
+$('epNo').onclick=epClose;
+$('epbg').onclick=e=>{if(e.target===$('epbg'))epClose()};
+document.addEventListener('keydown',e=>{if(e.key==='Escape'&&$('epbg').classList.contains('on'))epClose()});
+$('epYes').onclick=async()=>{const m=$('epSeg').querySelector('button.on').dataset.m,body={key:epKey};
+  if(m==='monthly')body.months=+$('epMonths').value||0;
+  else if(m==='custom')body.mins=(+$('epDays').value||0)*1440+(+$('epHours').value||0)*60;
+  else{body.months=0;body.mins=0}
+  try{const j=await api('/api/setplan',body);toast('Updated · '+j.license.plan);epClose();refresh(true)}catch(x){toast(x.message,'err')}};
 let sTimer=0;
 $('search').oninput=()=>{clearTimeout(sTimer);sTimer=setTimeout(()=>{kq.q=$('search').value.trim();kq.off=0;loadKeys().catch(()=>{})},250)};
 $('pgSize').onchange=()=>{kq.limit=+$('pgSize').value;kq.off=0;loadKeys().catch(()=>{})};
