@@ -7,7 +7,7 @@ Discord bot + live license API + admin panel (single Python service).
 | DISCORD_TOKEN | bot token (Discord Developer Portal) |
 | ADMIN_PASSWORD | panel password (user = ADMIN_USER, default `Manok`) |
 | GH_TOKEN | GitHub PAT (repo scope) - mirrors keys.json to `my-menu` + backs up DB |
-| GH_DATA_REPO | private repo for DB backup (`tagapaslangmanok-hash/amn-license-data`) |
+| GH_DATA_REPO | private repo for DB backup (`GALITNAMANOK/amn-license-data`) |
 | GUILD_ID | optional, your server id -> slash commands appear instantly |
 | ADMIN_IDS | optional, extra Discord user ids allowed to use admin commands |
 | SCRIPT_KEY | long secret; the uploaded Lua is stored AES-encrypted (Fernet) on disk + in the GitHub backup. Keep it: without it a stored script can't be read (re-upload) |

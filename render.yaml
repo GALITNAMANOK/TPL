@@ -12,7 +12,7 @@ services:
       - key: GH_TOKEN
         sync: false
       - key: GH_DATA_REPO
-        value: tagapaslangmanok-hash/amn-license-data
+        value: GALITNAMANOK/amn-license-data
       - key: SESSION_SECRET
         generateValue: true
       - key: SCRIPT_KEY
