@@ -37,7 +37,7 @@ button:active{transform:translateY(1px)}
 label.lb{display:block;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:var(--mut);margin:0 0 6px}
 
 /* ---------- 3D background ---------- */
-.orb{position:fixed;border-radius:50%;filter:blur(92px);z-index:-2;pointer-events:none;opacity:.13;animation:float 22s ease-in-out infinite}
+.orb{position:fixed;border-radius:50%;filter:blur(70px);z-index:-2;pointer-events:none;opacity:.13;animation:float 22s ease-in-out infinite;will-change:transform;transform:translateZ(0);backface-visibility:hidden}
 .orb.a{width:360px;height:360px;left:-100px;top:30%;background:#ff3b8c}
 .orb.b{width:420px;height:420px;right:-120px;top:-80px;background:#6a45ff;animation-delay:-6s}
 @keyframes float{50%{transform:translate3d(36px,-26px,0) scale(1.08)}}
@@ -45,7 +45,7 @@ label.lb{display:block;font-size:11px;letter-spacing:.1em;text-transform:upperca
 /* ---------- shell ---------- */
 #app{display:none;min-height:100vh}
 .side{position:fixed;inset:0 auto 0 0;width:var(--side);padding:18px 14px;display:flex;flex-direction:column;gap:6px;
-  background:linear-gradient(180deg,rgba(13,13,19,.92),rgba(9,9,14,.92));border-right:1px solid var(--line);backdrop-filter:blur(10px);z-index:10}
+  background:linear-gradient(180deg,rgba(13,13,19,.98),rgba(9,9,14,.98));border-right:1px solid var(--line);z-index:10}
 .brand{display:flex;align-items:center;gap:12px;padding:4px 8px 16px;border-bottom:1px solid var(--line);margin-bottom:10px}
 .brandlogo{height:50px;width:auto;filter:drop-shadow(0 4px 12px rgba(155,107,255,.35))}
 .brand b{display:block;font-size:16px;letter-spacing:-.01em}
@@ -1115,22 +1115,19 @@ $('vkey').onkeydown=e=>{if(e.key==='Enter')$('val').click()};
 $('nadd').onclick=async()=>{try{await api('/api/users/add',{name:$('nu').value,password:$('np').value});$('nu').value=$('np').value='';toast('Admin added');loadUsers()}catch(e){toast(e.message,'err')}};
 $('cfgSave').onclick=async()=>{try{await api('/api/settings',{announcement:$('cfgAnn').value,maintenance:$('cfgMaint').checked,maint_msg:$('cfgMsg').value});toast('Settings saved')}catch(e){toast(e.message,'err')}};
 
-/* ---------- 3D: parallax scene + card tilt (one delegated listener, rAF-throttled) ---------- */
+/* ---------- 3D: login-screen parallax only (card tilt removed — it repainted the whole
+   hovered card, incl. the keys table, on every mouse move). Glare stays as a cheap CSS hover glow. ---------- */
 (function(){
   if(matchMedia('(prefers-reduced-motion:reduce)').matches||!matchMedia('(hover:hover) and (pointer:fine)').matches)return;
-  const root=document.documentElement;let raf=0,last=null,cur=null;
   document.querySelectorAll('.card').forEach(c=>{const g=document.createElement('div');g.className='glare';c.append(g)});
-  const reset=()=>{if(cur){cur.style.transform='';cur=null}};
+  const root=document.documentElement;let raf=0,last=null;
   function frame(){raf=0;const e=last;
-    root.style.setProperty('--px',(e.clientX/innerWidth-.5).toFixed(3));root.style.setProperty('--py',(e.clientY/innerHeight-.5).toFixed(3));
-    const c=e.target.closest?e.target.closest('.card'):null;
-    if(cur&&cur!==c)reset();
-    if(c){cur=c;const r=c.getBoundingClientRect(),x=(e.clientX-r.left)/r.width,y=(e.clientY-r.top)/r.height,amp=c.classList.contains('stat')?10:3;
-      c.style.transform='perspective(1000px) rotateX('+((.5-y)*amp)+'deg) rotateY('+((x-.5)*amp)+'deg) translateZ(0)';
-      c.style.setProperty('--mx',(x*100)+'%');c.style.setProperty('--my',(y*100)+'%')}
-  }
-  addEventListener('pointermove',e=>{last=e;if(!raf)raf=requestAnimationFrame(frame)},{passive:true});
-  document.addEventListener('pointerleave',reset);addEventListener('blur',reset);
+    root.style.setProperty('--px',(e.clientX/innerWidth-.5).toFixed(3));
+    root.style.setProperty('--py',(e.clientY/innerHeight-.5).toFixed(3))}
+  addEventListener('pointermove',e=>{
+    if(admin)return;                 // logged in: login parallax is hidden, so do no per-move work
+    last=e;if(!raf)raf=requestAnimationFrame(frame)
+  },{passive:true});
 })();
 
 /* ---------- command palette (Ctrl/⌘ + K) ---------- */
