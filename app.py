@@ -2,7 +2,7 @@
 
 Endpoints
   GET  /                 admin panel (login required for actions)
-  GET  /keys.json        LIVE key list read by the Lua menu (served from memory, never cached)
+  GET  /api/keys-raw     LIVE key list - admin session only (dashboard view; never public)
   GET  /api/validate?key=...   check a license or macho key
   POST /api/login | /api/logout, GET /api/me
   GET  /api/licenses, POST /api/generate, POST /api/revoke   (admin session)
@@ -804,6 +804,8 @@ async def banner(req):
 
 
 async def keys_json(req):
+    """Full key list. Admin session only - the menu must use /api/validate, never the whole list."""
+    need_admin(req)
     return web.Response(text=store.keys_json(), content_type="application/json", headers=NOCACHE)
 
 
@@ -817,12 +819,14 @@ async def validate(req):
     lic = store.find(key)
     if lic:
         return web.json_response({"valid": store.status(lic) == "Claimed", "status": store.status(lic),
-                                  "plan": lic["plan"], "user": lic["user"], "expires": lic["expires"]},
+                                  "plan": lic["plan"], "user": lic["user"], "expires": lic["expires"],
+                                  "admin": bool(lic.get("admin"))},
                                  headers=NOCACHE)
     for l in store.licenses:
         if l["machokey"] == key and l["status"] == "claimed":
             return web.json_response({"valid": store.status(l) == "Claimed", "status": store.status(l),
-                                      "plan": l["plan"], "user": l["user"], "expires": l["expires"]}, headers=NOCACHE)
+                                      "plan": l["plan"], "user": l["user"], "expires": l["expires"],
+                                      "admin": bool(l.get("admin"))}, headers=NOCACHE)
     return web.json_response({"valid": False, "status": "Not found"}, headers=NOCACHE)
 
 
@@ -1883,7 +1887,7 @@ async def on_cleanup(app):
 def make_app():
     app = web.Application(client_max_size=12 * 1024 * 1024, middlewares=[harden])
     app.add_routes([
-        web.get("/", index), web.get("/keys.json", keys_json), web.get("/banner.png", banner), web.get("/logo.png", logo), web.get("/logo-sm.png", logo_sm), web.get("/api/summary", summary), web.get("/api/keys", keys_page), web.get("/api/audit", audit_get), web.get("/health", health),
+        web.get("/", index), web.get("/api/keys-raw", keys_json), web.get("/banner.png", banner), web.get("/logo.png", logo), web.get("/logo-sm.png", logo_sm), web.get("/api/summary", summary), web.get("/api/keys", keys_page), web.get("/api/audit", audit_get), web.get("/health", health),
         web.get("/api/validate", validate), web.get("/api/ping", ping), web.get("/api/event", event), web.get("/api/menu-open", menu_open_ping), web.get("/api/history", history), web.get("/raw/tagapaslang.lua", raw_script),
         web.get("/api/script", script_get), web.post("/api/script", script_put), web.get("/api/diag", diag), web.get("/api/activity", activity), web.get("/api/online", online), web.post("/api/bot/{act}", bot_api), web.get("/api/config", config), web.get("/api/settings", settings_get),
         web.post("/api/settings", settings_set), web.post("/api/suspend", suspend_ep), web.post("/api/login", login), web.post("/api/logout", logout),

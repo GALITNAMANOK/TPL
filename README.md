@@ -16,9 +16,9 @@ Discord bot + live license API + admin panel (single Python service).
 `/redeem license machokey` · `/genkey days amount` (0 = lifetime) · `/revoke key` · `/keyinfo key`
 
 ## Live
-`GET /keys.json` is served from memory with `no-store`, so redeem/revoke is instant.
-Point the Lua `keyListUrl` at `https://<your-host>/keys.json` for zero delay
-(raw.githubusercontent.com caches ~5 min).
+`GET /api/validate?key=...` is served from memory with `no-store`, so redeem/revoke is instant.
+The Lua menu calls it with the Macho key and gets back one verdict - it never downloads the key list.
+`GET /api/keys-raw` returns the full list and requires an admin session.
 
 ## Running the bot elsewhere (Discord blocks Render's IPs)
 Render's shared IPs get HTTP 429 from Discord, so the bot must run on another host (your PC works).

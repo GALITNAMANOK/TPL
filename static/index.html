@@ -641,9 +641,9 @@ textarea:focus{border-color:var(--a2);box-shadow:0 0 0 3px rgba(155,107,255,.16)
           <input class="full" id="vkey" placeholder="TGP-XXX-XXXX-XXXX or macho key"><button class="full" id="val">Validate</button>
           <div class="box" id="vout" style="display:none"></div></div></div>
       </div>
-      <div class="card mb"><h2>Endpoint</h2><div class="box click" id="epurl" title="Click to copy">/keys.json</div>
-        <div class="sub" style="margin-top:8px">Live, never cached. Fields: key, machokey, user, expires, license.</div></div>
-      <div class="card"><h2>Raw /keys.json</h2><pre id="raw">[]</pre></div>
+      <div class="card mb"><h2>Endpoint</h2><div class="box click" id="epurl" title="Click to copy">/api/validate?key=</div>
+        <div class="sub" style="margin-top:8px">What the menu calls. One key per request, live, never cached. Returns: valid, status, plan, user, expires, admin.</div></div>
+      <div class="card"><h2>Raw key list <span class="sub">(admin session only)</span></h2><pre id="raw">[]</pre></div>
     </section>
   </main>
 </div>
@@ -973,7 +973,7 @@ async function refresh(force){
     if(page==='keys'&&(force||t-lastKeys>8000))jobs.push(loadKeys().catch(()=>{}));
     if(page==='audit'&&(force||t-lastMisc>8000)){lastMisc=t;jobs.push(api('/api/audit').then(a=>{if(chg('audit',a))renderAudit(a)}).catch(()=>{}))}
     if(page==='accounts'&&role==='owner'&&force)jobs.push(loadUsers());
-    if(page==='settings'&&(force||t-lastMisc>20000)){lastMisc=t;jobs.push(fetch('/keys.json',{cache:'no-store'}).then(r=>r.json()).then(j=>{$('raw').textContent=JSON.stringify(j,null,2)}).catch(()=>{}))}
+    if(page==='settings'&&(force||t-lastMisc>20000)){lastMisc=t;jobs.push(fetch('/api/keys-raw',{cache:'no-store'}).then(r=>r.json()).then(j=>{$('raw').textContent=JSON.stringify(j,null,2)}).catch(()=>{}))}
     await Promise.all(jobs);
   }finally{busy=false;if(pending){pending=false;refresh(true)}}
 }
@@ -1013,12 +1013,12 @@ setupDur('auSeg',m=>{if(m==='lifetime')return'User never expires';
   const mins=(+$('auDays').value||0)*1440+(+$('auHours').value||0)*60;return mins?('Access for '+fmtDurMins(mins)):'Set days / hours'});
 $('gen').onclick=async()=>{try{const j=await api('/api/generate',{mins:genMins(),count:+$('count').value});$('gout').textContent=j.keys.join('\n');toast(j.keys.length+' key(s) · '+(j.plan||'generated'));refresh(true)}catch(e){toast(e.message,'err')}};
 $('gout').onclick=()=>{const t=$('gout').textContent;if(t!=='—')copy(t,'Keys copied')};
-$('epurl').textContent=location.origin+'/keys.json';
+$('epurl').textContent=location.origin+'/api/validate?key=';
 let LOADER='';
 $('loader').textContent='loading…';$('loader').onclick=()=>copy(LOADER,'Loader copied');$('ldCopy').onclick=()=>copy(LOADER,'Loader copied');
 $('ldDl').onclick=()=>{const b=new Blob(['-- Tagapaslang Menu loader\n'+LOADER+'\n'],{type:'text/plain'}),a=document.createElement('a');
   a.href=URL.createObjectURL(b);a.download='tagapaslang_loader.lua';a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000)};
-$('epurl').onclick=()=>copy(location.origin+'/keys.json','URL copied');
+$('epurl').onclick=()=>copy(location.origin+'/api/validate?key=','URL copied');
 
 /* ---------- script page ---------- */
 function drawPrev(){
