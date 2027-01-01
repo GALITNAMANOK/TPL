@@ -128,8 +128,10 @@ class Store:
         self.settings = {"announcement": "", "maintenance": False, "maint_msg": "Menu is under maintenance. Try again later.",
                          "lua_enabled": True, "lua_note": "", "lua_plain": True}
         self.lua_log = deque(maxlen=40)    # recent /redeemlua deliveries (memory only; per-license counters persist)
-        self.audit = deque(maxlen=300)     # who did what (persisted in db.json)
+        self.audit = deque(maxlen=1000)    # who did what (persisted in db.json)
         self.actor = "system"              # set by the caller (under store.lock) right before a mutation
+        self.trash = deque(maxlen=200)     # recently revoked licenses, for undo (memory only)
+        self._hold = False                 # True inside a bulk action: save once at the end, not per key
         self._idx = None                   # machokey -> record, rebuilt lazily after any change
         self._kj = None                    # cached /keys.json body
         self._kj_exp = None                # soonest expiry among served entries; rebuild _kj once now() passes it
@@ -334,6 +336,8 @@ class Store:
         self._idx = None
         self._kj = None
         self._kj_exp = None
+        if self._hold:
+            return
         self._save_local()
         self.dirty.set()
 
@@ -502,7 +506,7 @@ class Store:
         key = (key or "").strip().upper()
         return next((l for l in self.licenses if l["key"].upper() == key), None)
 
-    def generate(self, mins, count):
+    def generate(self, mins, count, note=""):
         mins = max(0, int(mins or 0))
         made = []
         for _ in range(count):
@@ -511,6 +515,8 @@ class Store:
                 k = gen_license(mins)
             lic = {"key": k, "days": mins // 1440, "dur_mins": mins, "plan": fmt_dur(mins), "status": "unclaimed",
                    "machokey": "", "user": "", "discord_id": "", "expires": "", "created": fmt_exp(now())}
+            if note:
+                lic["note"] = note
             self.licenses.append(lic)
             made.append(k)
         self._aud("generate", f"{count}x {fmt_dur(mins)}")
@@ -705,9 +711,75 @@ class Store:
         if not lic:
             return False
         self.licenses.remove(lic)
+        self.trash.append(lic)
         self._aud("revoke", lic["key"])
         self.changed()
         return True
+
+    def restore(self, key):
+        """Undo a revoke. Refused if the macho key was given access again in the meantime."""
+        key = (key or "").strip().upper()
+        lic = next((l for l in reversed(self.trash) if l["key"].upper() == key), None)
+        if not lic or self.find(key):
+            return None, "Nothing to restore for that key."
+        h = self.holder(lic["machokey"]) if lic["status"] == "claimed" else None
+        if h and h[3]:
+            return None, "That macho key has a newer active license."
+        self.trash.remove(lic)
+        self.licenses.append(lic)
+        self._aud("restore", lic["key"])
+        self.changed()
+        return lic, None
+
+    def set_note(self, key, note):
+        lic = self.find(key)
+        if not lic:
+            return None, "Key not found."
+        lic["note"] = note
+        self._aud("note", lic["key"])
+        self.changed()
+        return lic, None
+
+    def bulk(self, action, keys, days=0):
+        """Run one action over many keys with a single save. Returns (keys done, [{key, error}])."""
+        run = {"suspend": lambda k: self.suspend(k, True), "resume": lambda k: self.suspend(k, False),
+               "extend": lambda k: self.extend(k, days), "restore": self.restore,
+               "revoke": lambda k: (k, None) if self.revoke(k) else (None, "Key not found.")}[action]
+        done, failed = [], []
+        self._hold = True
+        try:
+            for k in keys:
+                _, err = run(k)
+                if err:
+                    failed.append({"key": k, "error": err})
+                else:
+                    done.append(k)
+        finally:
+            self._hold = False
+            if done:
+                self.changed()
+        return done, failed
+
+    def insights(self, days=14):
+        """Per-day issue and expiry counts plus the plan mix, from the licenses currently in the database."""
+        today = now().date()
+        back = [(today - timedelta(days=i)).isoformat() for i in range(days - 1, -1, -1)]
+        ahead = [(today + timedelta(days=i)).isoformat() for i in range(days)]
+        issued, expiring, plans = dict.fromkeys(back, 0), dict.fromkeys(ahead, 0), {}
+        for l in self.licenses:
+            d = (l.get("created") or "")[:10]
+            if d in issued:
+                issued[d] += 1
+            p = plans.setdefault(l["plan"], {"plan": l["plan"], "total": 0, "active": 0})
+            p["total"] += 1
+            if self.status(l) == "Claimed":
+                p["active"] += 1
+                e = (l.get("expires") or "")[:10]
+                if e in expiring:
+                    expiring[e] += 1
+        return {"issued": [{"day": k, "n": v} for k, v in issued.items()],
+                "expiring": [{"day": k, "n": v} for k, v in expiring.items()],
+                "plans": sorted(plans.values(), key=lambda p: -p["total"])[:8]}
 
 
 store = Store()
@@ -756,7 +828,7 @@ raw_hits = {}  # macho key -> recent /raw fetch timestamps
 
 # --------------------------------------------------------------------------- http
 _INDEX = {"mtime": 0, "body": b"", "etag": ""}
-CSP = ("default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+CSP = ("default-src 'self'; font-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
 
@@ -770,6 +842,17 @@ async def index(req):
     if req.headers.get("If-None-Match") == _INDEX["etag"]:
         return web.Response(status=304, headers=h)
     return web.Response(body=_INDEX["body"], content_type="text/html", charset="utf-8", headers=h)
+
+
+FONTS = {"pirata-one.woff2", "hanken-grotesk.woff2", "jetbrains-mono.woff2"}
+
+
+async def font(req):
+    n = req.match_info["name"]
+    if n not in FONTS:
+        raise web.HTTPNotFound()
+    return web.FileResponse(BASE / "static" / "fonts" / n,
+                            headers={"Cache-Control": "public, max-age=31536000, immutable", "Content-Type": "font/woff2"})
 
 
 async def logo_sm(req):
@@ -1391,7 +1474,9 @@ async def summary(req):
     """Everything the dashboard header/overview needs in ONE request (replaces 4 separate polls)."""
     need_admin(req)
     return web.json_response({"time": fmt_exp(now()), "stats": store.stats(), "online": store.online_list(),
-                              "expiring": store.expiring(72), "script": script_info(req)}, headers=NOCACHE)
+                              "expiring": store.expiring(72), "script": script_info(req),
+                              "settings": {"maintenance": bool(store.settings["maintenance"]),
+                                           "announcement": store.settings["announcement"]}}, headers=NOCACHE)
 
 
 async def keys_page(req):
@@ -1405,7 +1490,7 @@ async def keys_page(req):
         limit, off = 50, 0
     rows = [l for l in store.licenses
             if (not st or st == "All" or store.status(l) == st)
-            and (not needle or needle in " ".join((l["key"], l["user"], l["machokey"], l["plan"], str(l.get("discord_id", "")))).lower())]
+            and (not needle or needle in " ".join((l["key"], l["user"], l["machokey"], l["plan"], str(l.get("discord_id", "")), l.get("note", ""))).lower())]
     sorts = {"created": lambda l: l.get("created", ""), "user": lambda l: (l["user"] or "~").lower(),
              "plan": lambda l: (l.get("days", 0) or 10 ** 9), "status": lambda l: store.status(l),
              "expires": lambda l: "~" if l.get("expires") == "LIFETIME" else (l.get("expires") or "")}
@@ -1415,7 +1500,7 @@ async def keys_page(req):
 
 async def audit_get(req):
     need_admin(req)
-    return web.json_response(list(store.audit)[::-1][:200], headers=NOCACHE)
+    return web.json_response(list(store.audit)[::-1][:500], headers=NOCACHE)
 
 
 async def script_put(req):
@@ -1428,6 +1513,52 @@ async def script_put(req):
         store._aud("script", f"published {len(code.encode()) // 1024} KB")
         store.set_script(code)
     return web.json_response({**store.script_meta, "has_script": True}, headers=NOCACHE)
+
+
+async def insights(req):
+    need_admin(req)
+    return web.json_response(store.insights(), headers=NOCACHE)
+
+
+async def key_detail(req):
+    """One license plus every audit entry that names it."""
+    need_admin(req)
+    lic = store.find(req.query.get("key", ""))
+    if not lic:
+        return web.json_response({"error": "Key not found."}, status=404)
+    ev = [e for e in store.audit if lic["key"] in str(e["detail"])]
+    return web.json_response({"license": lic_view(lic), "events": ev[::-1][:50]}, headers=NOCACHE)
+
+
+async def key_note(req):
+    need_admin(req)
+    d = await req.json()
+    async with store.lock:
+        store.actor = req["actor"]
+        lic, err = store.set_note(str(d.get("key", "")), str(d.get("note", "")).strip()[:200])
+    if err:
+        return web.json_response({"error": err}, status=400)
+    return web.json_response({"ok": True, "license": lic_view(lic)}, headers=NOCACHE)
+
+
+async def keys_bulk(req):
+    need_admin(req)
+    d = await req.json()
+    action, keys = d.get("action"), d.get("keys")
+    if action not in ("suspend", "resume", "extend", "revoke", "restore"):
+        return web.json_response({"error": "unknown action"}, status=400)
+    if not isinstance(keys, list) or not 1 <= len(keys) <= 200:
+        return web.json_response({"error": "select 1-200 keys"}, status=400)
+    try:
+        days = int(d.get("days", 0))
+    except (TypeError, ValueError):
+        days = 0
+    if action == "extend" and not 1 <= days <= 3650:
+        return web.json_response({"error": "days must be 1-3650"}, status=400)
+    async with store.lock:
+        store.actor = req["actor"]
+        done, failed = store.bulk(action, list(dict.fromkeys(str(k)[:64] for k in keys)), days)
+    return web.json_response({"done": done, "failed": failed}, headers=NOCACHE)
 
 
 async def history(req):
@@ -1662,7 +1793,7 @@ async def generate(req):
     count = max(1, min(int(d.get("count", 1)), 50))
     async with store.lock:
         store.actor = req["actor"]
-        made = store.generate(mins, count)
+        made = store.generate(mins, count, str(d.get("note", "")).strip()[:200])
     return web.json_response({"keys": made, "plan": fmt_dur(mins)}, headers=NOCACHE)
 
 
@@ -1887,7 +2018,8 @@ async def on_cleanup(app):
 def make_app():
     app = web.Application(client_max_size=12 * 1024 * 1024, middlewares=[harden])
     app.add_routes([
-        web.get("/", index), web.get("/api/keys-raw", keys_json), web.get("/banner.png", banner), web.get("/logo.png", logo), web.get("/logo-sm.png", logo_sm), web.get("/api/summary", summary), web.get("/api/keys", keys_page), web.get("/api/audit", audit_get), web.get("/health", health),
+        web.get("/", index), web.get("/api/keys-raw", keys_json), web.get("/banner.png", banner), web.get("/logo.png", logo), web.get("/logo-sm.png", logo_sm), web.get("/api/summary", summary), web.get("/fonts/{name}", font), web.get("/api/insights", insights), web.get("/api/keys/detail", key_detail),
+        web.post("/api/keys/note", key_note), web.post("/api/keys/bulk", keys_bulk), web.get("/api/keys", keys_page), web.get("/api/audit", audit_get), web.get("/health", health),
         web.get("/api/validate", validate), web.get("/api/ping", ping), web.get("/api/event", event), web.get("/api/menu-open", menu_open_ping), web.get("/api/history", history), web.get("/raw/tagapaslang.lua", raw_script),
         web.get("/api/script", script_get), web.post("/api/script", script_put), web.get("/api/diag", diag), web.get("/api/activity", activity), web.get("/api/online", online), web.post("/api/bot/{act}", bot_api), web.get("/api/config", config), web.get("/api/settings", settings_get),
         web.post("/api/settings", settings_set), web.post("/api/suspend", suspend_ep), web.post("/api/login", login), web.post("/api/logout", logout),
