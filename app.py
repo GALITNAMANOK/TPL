@@ -971,11 +971,11 @@ async def menu_open_ping(req):
     server = "".join(c for c in req.query.get("sv", "") if c.isprintable())[:64]
     ip = client_ip(req)
     now_t = time.time()
-    tag = key or ("ip:" + (ip or "?"))
+    h = store.holder(key) if key else None
+    tag = key if h else "ip:" + (ip or "?")
     if now_t - _menu_open_seen.get(tag, 0) < 20:  # collapse rapid open/close toggles
         return web.json_response({"ok": True, "throttled": True}, headers=NOCACHE)
     _menu_open_seen[tag] = now_t
-    h = store.holder(key) if key else None
     name = (h[0] if h else "") or ingame or "Unknown"
     plan = (h[1] if h else "") or "—"
     asyncio.create_task(seclog_menu_open(req.app, ip, name, plan, key or "—",
@@ -1096,55 +1096,108 @@ _seclog_stats = {
     "last_fail_ts": 0.0,  # unix ts of last failed POST
     "last_error": "",     # last error message
     "last_kind": "",      # "menu_open" | "theft" | "selftest" | "admin_test"
+    "dropped": 0,         # log entries given up on
     "webhook_set": bool(SECLOG_WEBHOOK),
 }
 
 
+_seclog_q = deque()       # embeds waiting to be sent: (embed, kind)
+_seclog_wake = asyncio.Event()
+SECLOG_MAX = 500          # oldest entries are dropped past this, so a dead webhook cannot eat memory
+
+
+def _seclog_result(ok, status, text):
+    now_t = time.time()
+    if ok:
+        _seclog_stats.update(posts_ok=_seclog_stats["posts_ok"] + 1, last_ok_ts=now_t, last_error="")
+    else:
+        text = str(text).replace(SECLOG_WEBHOOK, "<webhook>") if SECLOG_WEBHOOK else str(text)
+        _seclog_stats.update(posts_fail=_seclog_stats["posts_fail"] + 1, last_fail_ts=now_t,
+                             last_error=(f"HTTP {status}: " if status else "") + text[:200])
+        print("[seclog] POST failed:", _seclog_stats["last_error"])
+    return ok, status, text
+
+
 async def _seclog_post(session, payload, kind="other"):
-    """POST a payload with Discord 429 retry (uses Retry-After). Records every attempt in _seclog_stats.
+    """POST one webhook message. Retries 429 (honouring Retry-After), 5xx and network errors.
     Returns (ok: bool, http_status: int, text: str). Never raises."""
     _seclog_stats["last_kind"] = kind
     if not SECLOG_WEBHOOK:
-        _seclog_stats["posts_fail"] += 1
-        _seclog_stats["last_fail_ts"] = time.time()
-        _seclog_stats["last_error"] = "SECLOG_WEBHOOK not set"
-        return False, 0, "SECLOG_WEBHOOK not set"
-    for attempt in range(3):
+        return _seclog_result(False, 0, "SECLOG_WEBHOOK not set")
+    payload = {"username": "Tagapaslang Security", "allowed_mentions": {"parse": []}, **payload}
+    status, txt = 0, ""
+    for attempt in range(4):
+        wait = 2 ** attempt
         try:
-            async with session.post(SECLOG_WEBHOOK, json=payload,
-                                    timeout=aiohttp.ClientTimeout(total=10)) as r:
-                txt = await r.text()
-                if r.status in (200, 204):
-                    _seclog_stats["posts_ok"] += 1
-                    _seclog_stats["last_ok_ts"] = time.time()
-                    return True, r.status, txt
-                if r.status == 429:
+            async with session.post(SECLOG_WEBHOOK, json=payload, timeout=aiohttp.ClientTimeout(total=10)) as r:
+                status, txt = r.status, await r.text()
+                if status in (200, 204):
+                    return _seclog_result(True, status, txt)
+                if status == 429:
                     _seclog_stats["rate_limited"] += 1
                     try:
-                        body = await r.json(content_type=None)
-                        wait = float(body.get("retry_after", 1.0))
+                        wait = float(json.loads(txt)["retry_after"])
                     except Exception:
                         wait = float(r.headers.get("Retry-After", "1") or 1)
-                    wait = min(max(wait, 0.1), 5.0)
-                    await asyncio.sleep(wait)
-                    continue
-                # permanent failure (4xx that isn't 429, or 5xx)
-                _seclog_stats["posts_fail"] += 1
-                _seclog_stats["last_fail_ts"] = time.time()
-                _seclog_stats["last_error"] = f"HTTP {r.status}: {txt[:200]}"
-                print(f"[seclog-{kind}] POST failed HTTP {r.status}: {txt[:200]} "
-                      "(check SECLOG_WEBHOOK in Render — a 404 means the webhook URL is wrong/old/deleted)")
-                return False, r.status, txt
+                elif status < 500:  # 401/404 = webhook deleted or wrong URL, 400 = bad payload: retrying cannot help
+                    break
         except Exception as e:
-            _seclog_stats["posts_fail"] += 1
-            _seclog_stats["last_fail_ts"] = time.time()
-            _seclog_stats["last_error"] = f"exception: {e!r}"
-            print(f"[seclog-{kind}] POST exception:", repr(e))
-            return False, 0, repr(e)
-    _seclog_stats["posts_fail"] += 1
-    _seclog_stats["last_fail_ts"] = time.time()
-    _seclog_stats["last_error"] = "exhausted retries (repeated 429)"
-    return False, 429, "exhausted retries"
+            status, txt = 0, repr(e)
+        if attempt < 3:
+            await asyncio.sleep(min(max(wait, 0.1), 30))
+    return _seclog_result(False, status, txt)
+
+
+def seclog_push(embed, kind):
+    """Queue one embed for #logs. The worker sends them in order and in batches, so a burst is not lost to rate limits."""
+    if not SECLOG_WEBHOOK:
+        return
+    if len(_seclog_q) >= SECLOG_MAX:
+        _seclog_q.popleft()
+        _seclog_stats["dropped"] += 1
+    _seclog_q.append((embed, kind))
+    _seclog_wake.set()
+
+
+def _embed_len(e):
+    return (len(e.get("title", "")) + len(e.get("description", "")) + len(e.get("footer", {}).get("text", ""))
+            + sum(len(f["name"]) + len(f["value"]) for f in e.get("fields", ())))
+
+
+async def seclog_worker(app):
+    while True:
+        await _seclog_wake.wait()
+        _seclog_wake.clear()
+        while _seclog_q:
+            batch, size, kind = [], 0, ""
+            while _seclog_q and len(batch) < 10:  # Discord: max 10 embeds and 6000 characters per message
+                n = _embed_len(_seclog_q[0][0])
+                if batch and size + n > 5800:
+                    break
+                e, kind = _seclog_q.popleft()
+                batch.append(e)
+                size += n
+            ok, status, _ = await _seclog_post(app["http"], {"embeds": batch}, kind=kind)
+            if not ok:
+                _seclog_stats["dropped"] += len(batch)
+            await asyncio.sleep(0.5)
+
+
+def _trim_seen():
+    """Forget old per-IP / per-key log state so these dicts do not grow forever."""
+    cut = time.time() - 86400
+    for d in (_menu_open_seen, _online_seen, _theft_seen):
+        for k in [k for k, t in d.items() if t < cut]:
+            del d[k]
+    for k in [k for k, q in _theft_count.items() if not q or q[-1] < cut]:
+        del _theft_count[k]
+    for k in [k for k, v in _geo_cache.items() if v[1] < cut]:
+        del _geo_cache[k]
+
+
+def _code(v, n=64):
+    """Text from outside, safe inside `inline code` in Discord."""
+    return "`" + (str(v or "").replace("`", "'").replace("\n", " ")[:n] or "—") + "`"
 
 
 def client_ip(req):
@@ -1220,7 +1273,7 @@ async def seclog_menu_open(app, ip, name, plan, machokey, server="", ingame="", 
         fields = [
             {"name": "👤 Key owner", "value": name or "—", "inline": True},
             {"name": "📦 Plan", "value": plan or "—", "inline": True},
-            {"name": "🔑 Macho key", "value": f"`{_mask(machokey)}`", "inline": True},
+            {"name": "🔑 Macho key", "value": _code(_mask(machokey)), "inline": True},
             {"name": "🌐 IP", "value": f"`{ip or '—'}`", "inline": True},
             {"name": "📍 Approx. location (by IP)", "value": loc, "inline": True},
             {"name": "🏢 ISP", "value": (g.get("isp") or "—") + (" ⚠️ VPN/host" if g.get("vpn") else ""), "inline": True},
@@ -1228,7 +1281,7 @@ async def seclog_menu_open(app, ip, name, plan, machokey, server="", ingame="", 
         if ingame:
             fields.append({"name": "🎮 In-game name", "value": ingame[:64], "inline": True})
         if server:
-            fields.append({"name": "🖧 Server", "value": f"`{server[:64]}`", "inline": True})
+            fields.append({"name": "🖧 Server", "value": _code(server), "inline": True})
         if distinct > 1:
             fields.append({"name": "Distinct IPs on this key", "value": str(distinct) + (" — possible sharing" if distinct > 2 else ""), "inline": False})
         title = ("🕹️ Menu opened in-game" if source == "ingame"
@@ -1238,7 +1291,7 @@ async def seclog_menu_open(app, ip, name, plan, machokey, server="", ingame="", 
             "color": 0x6CB8FF if source == "ingame" else (0xF0B840 if moved else 0x9B6BFF), "fields": fields,
             "footer": {"text": "Tagapaslang Menu • security log"},
             "timestamp": datetime.now(timezone.utc).isoformat()}]}
-        await _seclog_post(session, payload, kind="menu_open")
+        seclog_push(payload["embeds"][0], "menu_open")
     except Exception as e:
         print("[seclog] menu-open error:", repr(e))
 
@@ -1255,7 +1308,7 @@ async def seclog_online(app, ip, name, plan, machokey, ingame=""):
         fields = [
             {"name": "👤 Key owner", "value": name or "—", "inline": True},
             {"name": "📦 Plan", "value": plan or "—", "inline": True},
-            {"name": "🔑 Macho key", "value": f"`{_mask(machokey)}`", "inline": True},
+            {"name": "🔑 Macho key", "value": _code(_mask(machokey)), "inline": True},
             {"name": "🌐 IP", "value": f"`{ip or '—'}`", "inline": True},
             {"name": "📍 Approx. location (by IP)", "value": loc, "inline": True},
             {"name": "🏢 ISP", "value": (g.get("isp") or "—") + (" ⚠️ VPN/host" if g.get("vpn") else ""), "inline": True},
@@ -1267,7 +1320,7 @@ async def seclog_online(app, ip, name, plan, machokey, ingame=""):
             "color": 0x43B581, "fields": fields,
             "footer": {"text": "Tagapaslang Menu • presence log"},
             "timestamp": datetime.now(timezone.utc).isoformat()}]}
-        await _seclog_post(session, payload, kind="online")
+        seclog_push(payload["embeds"][0], "online")
     except Exception as e:
         print("[seclog] online error:", repr(e))
 
@@ -1321,7 +1374,7 @@ async def seclog_theft(app, ip, reason, key="", name="", ua="", acct="", discord
         fields = [
             {"name": "🚨 What they tried", "value": reason, "inline": False},
             {"name": "🧾 Account on this key", "value": owner, "inline": False},
-            {"name": "🔑 Key tried", "value": f"`{_mask(key) or '—'}`", "inline": True},
+            {"name": "🔑 Key tried", "value": _code(_mask(key)), "inline": True},
             {"name": "🎮 In-game name", "value": name or "—", "inline": True},
             {"name": "🔁 Attempts (15m)", "value": str(tries) + (" — repeat offender" if hot else ""), "inline": True},
             {"name": "🌐 IP", "value": f"`{ip or '—'}`", "inline": True},
@@ -1329,7 +1382,7 @@ async def seclog_theft(app, ip, reason, key="", name="", ua="", acct="", discord
             {"name": "🏢 ISP", "value": (g.get("isp") or "—") + (" ⚠️ VPN/host" if g.get("vpn") else ""), "inline": True},
         ]
         if ua:
-            fields.append({"name": "🧰 Client", "value": f"`{ua[:200]}`", "inline": False})
+            fields.append({"name": "🧰 Client", "value": _code(ua, 200), "inline": False})
         # Burst counter in title so repeat probes stay visible even inside dedupe window.
         burst_tag = f" (×{tries_min} in 1m)" if tries_min >= 3 else ""
         payload = {"username": "Tagapaslang Security", "embeds": [{
@@ -1339,32 +1392,25 @@ async def seclog_theft(app, ip, reason, key="", name="", ua="", acct="", discord
             "color": 0xE03131 if hot else 0xF08C00, "fields": fields,
             "footer": {"text": "Tagapaslang Menu • theft watch"},
             "timestamp": datetime.now(timezone.utc).isoformat()}]}
-        await _seclog_post(session, payload, kind="theft")
+        seclog_push(payload["embeds"][0], "theft")
     except Exception as e:
         print("[seclog-theft] error:", repr(e))
 
 
 async def seclog_selftest(app):
-    """On boot: confirm the #logs webhook actually works, and say so in Render logs + #logs.
-    This turns a silent misconfiguration (wrong/old SECLOG_WEBHOOK) into a visible one."""
+    """On boot: ask Discord whether the webhook still exists, without posting a message on every restart."""
     if not SECLOG_WEBHOOK:
-        print("[seclog] SECLOG_WEBHOOK is NOT set — menu-open and theft logging are OFF. "
-              "Set it in Render → Environment to your current #logs webhook URL.")
+        print("[seclog] SECLOG_WEBHOOK is NOT set - the security log is OFF. Set it in Render > Environment.")
         return
     try:
-        payload = {"username": "Tagapaslang Security", "embeds": [{
-            "title": "✅ Security log connected",
-            "description": "Menu-open and theft logging are live. This is the boot check.",
-            "color": 0x57F287, "footer": {"text": "Tagapaslang Menu • boot"},
-            "timestamp": datetime.now(timezone.utc).isoformat()}]}
-        ok, status, txt = await _seclog_post(app["http"], payload, kind="selftest")
-        if ok:
-            print("[seclog] webhook OK — boot test posted to #logs")
-        else:
-            print(f"[seclog] webhook POST failed HTTP {status}: {txt[:200]} "
-                  "— the SECLOG_WEBHOOK in Render is likely wrong/old/deleted; paste your current webhook URL")
+        async with app["http"].get(SECLOG_WEBHOOK, timeout=aiohttp.ClientTimeout(total=10)) as r:
+            if r.status == 200:
+                print("[seclog] webhook OK")
+            elif r.status in (401, 404):
+                _seclog_stats["last_error"] = f"HTTP {r.status}: the webhook was deleted or its URL is wrong"
+                print("[seclog]", _seclog_stats["last_error"])
     except Exception as e:
-        print("[seclog] webhook self-test error:", repr(e))
+        print("[seclog] webhook check error:", type(e).__name__)
 
 
 async def seclog_health(req):
@@ -1376,6 +1422,7 @@ async def seclog_health(req):
     s["now_ts"] = now_t
     s["last_ok_age_sec"] = (now_t - s["last_ok_ts"]) if s["last_ok_ts"] else None
     s["last_fail_age_sec"] = (now_t - s["last_fail_ts"]) if s["last_fail_ts"] else None
+    s["queued"] = len(_seclog_q)
     s["theft_dedupe_active_keys"] = len(_theft_seen)
     s["open_seen_keys"] = len(_open_seen)
     return web.json_response(s, headers=NOCACHE)
@@ -1391,7 +1438,7 @@ async def seclog_test(req):
         "color": 0x5865F2, "footer": {"text": "Tagapaslang Menu • admin test"},
         "timestamp": datetime.now(timezone.utc).isoformat()}]}
     ok, status, txt = await _seclog_post(req.app["http"], payload, kind="admin_test")
-    return web.json_response({"ok": ok, "status": status, "response": txt[:500],
+    return web.json_response({"ok": ok, "status": status, "response": str(txt)[:300],
                               "webhook_set": bool(SECLOG_WEBHOOK)}, headers=NOCACHE)
 
 
@@ -1589,6 +1636,19 @@ async def bot_api(req):
     act = req.match_info["act"]
     d = await req.json()
     S = lambda k, n=64: str(d.get(k, ""))[:n]
+    if act == "log":  # the bot has no log channel of its own: forward its embed to the #logs webhook
+        if not SECLOG_WEBHOOK:
+            return web.json_response({"error": "SECLOG_WEBHOOK is not set on the website."})
+        e = d.get("embed") if isinstance(d.get("embed"), dict) else {}
+        out = {"title": str(e.get("title") or "Bot")[:256], "description": str(e.get("description") or "")[:2000],
+               "color": int(e.get("color") or 0) & 0xFFFFFF, "footer": {"text": "Tagapaslang Menu • Discord bot"},
+               "timestamp": datetime.now(timezone.utc).isoformat(),
+               "fields": [{"name": str(f.get("name") or "—")[:256], "value": str(f.get("value") or "—")[:1024],
+                           "inline": bool(f.get("inline"))} for f in (e.get("fields") or [])[:10]]}
+        seclog_push(out, "bot")
+        return web.json_response({"ok": True})
+    if act == "logstatus":
+        return web.json_response({k: _seclog_stats[k] for k in ("webhook_set", "posts_ok", "posts_fail", "dropped", "last_error")})
     async with store.lock:
         store.actor = "discord bot"
         if act == "redeem":
@@ -1885,7 +1945,7 @@ async def genkey(i: discord.Interaction, days: app_commands.Range[int, 0, 3650],
     if not is_admin(i):
         return await i.response.send_message("❌ Admins only.", ephemeral=True)
     async with store.lock:
-        made = store.generate(days, amount)
+        made = store.generate(days * 1440, amount)
     await i.response.send_message(f"🔑 **{plan_label(days)}** x{amount}\n```\n" + "\n".join(made) + "\n```",
                                   ephemeral=True)
 
@@ -1982,6 +2042,7 @@ async def keepalive(session):
 async def sampler():
     while True:
         try:
+            _trim_seen()
             store.hist.append((int(time.time()), sum(1 for u in store.online_list() if u["online"])))
         except Exception as e:
             print("[sampler]", e)
@@ -1996,7 +2057,7 @@ async def on_startup(app):
         store.set_user(ADMIN_USER, ADMIN_PASSWORD, "owner")
         store._save_local()
     app["tasks"] = [asyncio.create_task(store.pusher()), asyncio.create_task(keepalive(app["http"])),
-                    asyncio.create_task(sampler()), asyncio.create_task(seclog_selftest(app))]
+                    asyncio.create_task(sampler()), asyncio.create_task(seclog_worker(app)), asyncio.create_task(seclog_selftest(app))]
     print(f"[bot] DISCORD_TOKEN present: {bool(DISCORD_TOKEN)} (length {len(DISCORD_TOKEN)}, expected ~70)")
     if DISCORD_TOKEN:
         app["tasks"].append(asyncio.create_task(run_bot()))

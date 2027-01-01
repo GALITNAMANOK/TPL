@@ -355,6 +355,7 @@ dl{display:grid;grid-template-columns:110px minmax(0,1fr);gap:8px 12px;margin:0}
         <div class="p"><div class="ph"><h2>This device</h2></div><label class="sw"><input type="checkbox" id="jn"><span>Tell me when a player comes online<br><span class="sub">Shows a message in this panel while it is open.</span></span></label></div>
         <div class="p"><div class="ph"><h2>Validation endpoint</h2><button class="sm" id="epC">Copy</button></div><pre class="code" id="ep"></pre></div>
       </div>
+      <div class="p" style="margin-bottom:38px"><div class="ph"><h2>Discord log</h2><button class="sm" id="lgT">Send test message</button></div><div class="row"><i class="dot idle" id="lgD"></i><b id="lgH">Checking…</b></div><p class="sub" id="lgS"></p></div>
       <details class="p" id="rawD"><summary style="cursor:pointer;font-weight:650;font-size:17px">Raw key list</summary><p class="sub" style="margin:8px 0 12px">Visible only to signed-in admins.</p><pre class="code" id="raw"></pre></details>
     </section>
   </main>
@@ -601,6 +602,11 @@ $('cf').onsubmit=e=>{e.preventDefault();act($('cS'),async()=>{const c=cfgNow();i
 $('vf').onsubmit=e=>{e.preventDefault();act(e.submitter,async()=>{const j=await api('/api/validate?key='+encodeURIComponent($('vk').value.trim()));
   fill('vo',(ST[j.status]?[['Access',j.valid?'Allowed':'Denied'],['Status',stat(j.status)],['Plan',j.plan],['User',j.user||'–'],['Expires',expiry(j.expires)]]:[['Result','No license matches this key']]).map(([a,b])=>[h('dt',{},a),h('dd',{},b)]));$('vo').hidden=false})};
 $('ep').textContent=location.origin+'/api/validate?key=';$('epC').onclick=()=>copy($('ep').textContent,'URL copied');
+function renderLog(s){const bad=s.last_error&&!(s.last_ok_ts>s.last_fail_ts);$('lgD').className='dot'+(!s.webhook_set||bad?' off':'');$('lgT').disabled=!s.webhook_set;
+  $('lgH').textContent=!s.webhook_set?'No webhook is set':bad?'Discord is refusing messages':'Connected';
+  $('lgS').textContent=!s.webhook_set?'Create a webhook in your private log channel, then save its URL as SECLOG_WEBHOOK in Render, under Environment.':bad?s.last_error:plural(s.posts_ok,'message')+' sent since the server started'+(s.last_ok_ts?', last '+ago(s.last_ok_ts):'')+(s.queued?', '+s.queued+' waiting':'')+(s.dropped?', '+s.dropped+' lost':'')+'.'}
+const loadLog=()=>api('/api/seclog/health').then(renderLog);
+$('lgT').onclick=e=>{const b=e.currentTarget;act(b,async()=>{const j=await api('/api/seclog/test',{});await loadLog();if(!j.ok)throw new Error('Discord did not accept it'+(j.status?' (HTTP '+j.status+')':''));toast('Test sent. Check your log channel.')})};
 const loadRaw=()=>act(null,async()=>{$('raw').textContent=JSON.stringify(await api('/api/keys-raw'),null,2)});$('rawD').ontoggle=()=>$('rawD').open&&loadRaw();
 
 /* ---------- data loop: one summary call, renders only what changed, sleeps while the tab is hidden ---------- */
@@ -615,6 +621,7 @@ async function refresh(force){if(!me||(document.hidden&&!force))return;if(busy){
     if(page==='live')get('/api/diag',d=>{if(chg('diag',d))renderDiag(d)});
     if(page==='keys'&&(force||t-last.keys>8000)&&!$('rows').contains(document.activeElement))J.push(loadKeys().catch(()=>{}));
     if(page==='audit'&&(force||t-last.slow>8000)){last.slow=t;get('/api/audit',a=>{AUD=a;if(chg('aud',a))renderAudit()})}
+    if(page==='settings'&&(force||t-last.slow>8000)){last.slow=t;J.push(loadLog().catch(()=>{}))}
     if(page==='accounts'&&force)J.push(loadUsers().catch(()=>{}));
     await Promise.all(J)}finally{busy=false;if(again){again=false;refresh(true)}}}
 $('ref').onclick=e=>act(e.currentTarget,async()=>{await refresh(true);toast('Up to date')});

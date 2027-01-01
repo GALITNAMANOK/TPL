@@ -7,13 +7,17 @@ Env (bot.env or real env vars):
   DISCORD_TOKEN, BOT_API_KEY (same as on Render), WEB_URL, GUILD_ID
   ADMIN_IDS         optional  extra Discord user ids allowed to use admin commands
   LOG_CHANNEL_ID    optional  channel for redeems / generated keys / revokes AND security alerts
-                              (denied Lua grabs, loader scraping, repeated key guessing)
+                              (denied Lua grabs, loader scraping, repeated key guessing).
+                              Empty = they go to the website's SECLOG_WEBHOOK channel instead.
   CUSTOMER_ROLE_ID  optional  role given automatically after a successful /redeem
 """
 import io
+import logging
 import os
+import sys
 import time
 from datetime import datetime, timedelta, timezone
+from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 _f = Path(__file__).with_name("bot.env")
@@ -36,17 +40,35 @@ LOG_CHANNEL_ID = os.environ.get("LOG_CHANNEL_ID", "").strip()
 ROLE_ID = os.environ.get("CUSTOMER_ROLE_ID", "").strip()
 
 PHT = timezone(timedelta(hours=8))
-PURPLE, GREEN, RED, AMBER = 0x9B6BFF, 0x3DDC7A, 0xFF5D6C, 0xF0B840
-FOOT = "Tagapaslang Menu • ADVANCE LUA MENU"
+# the scheduled task runs without a window, so everything worth knowing also goes to bot.log
+_h = RotatingFileHandler(Path(__file__).with_name("bot.log"), maxBytes=500_000, backupCount=1, encoding="utf-8")
+discord.utils.setup_logging(handler=_h, formatter=logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+if sys.stderr:
+    logging.getLogger().addHandler(logging.StreamHandler())
+logger = logging.getLogger("bot")
+
+BRAND, GREEN, RED, AMBER = 0xAE1119, 0x3DDC7A, 0xFF5D6C, 0xF0B840
+FOOT = "Tagapaslang Menu"
 
 
 # --------------------------------------------------------------------------- helpers
-def emb(title, desc=None, color=PURPLE, fields=()):
+def emb(title, desc=None, color=BRAND, fields=()):
     e = discord.Embed(title=title, description=desc, color=color, timestamp=datetime.now(timezone.utc))
     for n, v, inline in fields:
         e.add_field(name=n, value=v, inline=inline)
     e.set_footer(text=FOOT)
     return e
+
+
+def fit(lines, limit=1024):
+    """Join as many lines as Discord allows (1024 per field, 4096 per description) and say how many were left out."""
+    out, size = [], 0
+    for n, l in enumerate(lines):
+        if size + len(l) + 1 > limit - 20:
+            return "\n".join(out + [f"…and {len(lines) - n} more"])
+        out.append(l)
+        size += len(l) + 1
+    return "\n".join(out)
 
 
 def err(msg):
@@ -70,7 +92,7 @@ STATUS_ICON = {"Claimed": "🟢 Active", "Unclaimed": "🟡 Unclaimed", "Expired
 
 
 def lic_embed(l, title="License"):
-    color = {"Claimed": GREEN, "Unclaimed": AMBER, "Expired": RED, "Suspended": AMBER}.get(l["status"], PURPLE)
+    color = {"Claimed": GREEN, "Unclaimed": AMBER, "Expired": RED, "Suspended": AMBER}.get(l["status"], BRAND)
     f = [("Key", f"`{l['key']}`", False), ("Plan", l["plan"], True), ("Status", STATUS_ICON.get(l["status"], l["status"]), True)]
     if l["status"] != "Unclaimed":
         f += [("User", l["user"] or "—", True), ("Macho key", f"`{l['machokey']}`", True), ("Expires", exp_text(l), True)]
@@ -79,12 +101,18 @@ def lic_embed(l, title="License"):
 
 async def call(act, **body):
     try:
-        async with aiohttp.ClientSession() as s:
-            async with s.post(f"{WEB}/api/bot/{act}", json=body, headers={"X-Bot-Key": KEY},
-                              timeout=aiohttp.ClientTimeout(total=90)) as r:  # 90s: Render may be waking up
+        async with client.http_site.post(f"{WEB}/api/bot/{act}", json=body, headers={"X-Bot-Key": KEY}) as r:
+            if r.status == 401:
+                logger.error("the website rejected BOT_API_KEY; bot.env and Render must hold the same value")
+                return {"error": "The bot is not linked to the website. Please tell an admin."}
+            try:
                 return await r.json()
+            except (aiohttp.ContentTypeError, ValueError):
+                logger.error("/api/bot/%s answered HTTP %s without JSON", act, r.status)
+                return {"error": "The website is starting up or has a problem. Try again in a minute."}
     except Exception as e:
-        return {"error": f"Website unreachable ({type(e).__name__}). Try again in a minute."}
+        logger.error("/api/bot/%s failed: %r", act, e)
+        return {"error": "The website did not answer. Try again in a minute."}
 
 
 def is_admin(i: discord.Interaction):
@@ -97,13 +125,19 @@ def admin_check(i: discord.Interaction):
 
 
 async def log(embed):
-    if not LOG_CHANNEL_ID:
-        return
-    try:
-        ch = client.get_channel(int(LOG_CHANNEL_ID)) or await client.fetch_channel(int(LOG_CHANNEL_ID))
-        await ch.send(embed=embed)
-    except Exception as e:
-        print("[log]", e)
+    """Send to LOG_CHANNEL_ID; without one, or if it cannot be used, to the website's #logs webhook. Returns where it went."""
+    if LOG_CHANNEL_ID:
+        try:
+            ch = client.get_channel(int(LOG_CHANNEL_ID)) or await client.fetch_channel(int(LOG_CHANNEL_ID))
+            await ch.send(embed=embed, allowed_mentions=discord.AllowedMentions.none())
+            return "channel"
+        except Exception as e:
+            logger.error("cannot log to channel %s: %r", LOG_CHANNEL_ID, e)
+    r = await call("log", embed=embed.to_dict())
+    if r.get("ok"):
+        return "webhook"
+    logger.warning("log entry lost (%s): %s", embed.title, r.get("error"))
+    return None
 
 
 # --------------------------------------------------------------------------- abuse guard + security log
@@ -152,7 +186,23 @@ class Bot(discord.Client):
         self.tree = app_commands.CommandTree(self)
 
     async def setup_hook(self):
+        self.http_site = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=90))  # 90s: Render may be waking up
         self.add_view(PanelView())  # keeps the panel buttons working after restarts
+        # sync once per start; on_ready also fires on every reconnect and would hit Discord's rate limit
+        try:
+            if GUILD_ID:
+                g = discord.Object(id=int(GUILD_ID))
+                self.tree.copy_global_to(guild=g)
+                await self.tree.sync(guild=g)
+            else:
+                await self.tree.sync()
+        except discord.HTTPException as e:
+            logger.error("command sync failed: %r", e)
+
+    async def close(self):
+        if getattr(self, "http_site", None):
+            await self.http_site.close()
+        await super().close()
 
 
 client = Bot()
@@ -163,8 +213,11 @@ tree = client.tree
 async def on_error(i: discord.Interaction, e: app_commands.AppCommandError):
     if isinstance(e, app_commands.CheckFailure):
         return await reply(i, err("Admins only."))
-    print("[cmd error]", repr(e))
-    await reply(i, err("Something went wrong. Try again."))
+    logger.error("/%s failed", i.command.name if i.command else "?", exc_info=e)
+    try:
+        await reply(i, err("Something went wrong. Try again."))
+    except discord.HTTPException:
+        pass  # the interaction already expired
 
 
 # --------------------------------------------------------------------------- redeem (shared by command + modal)
@@ -184,7 +237,7 @@ async def redeem_core(i, license, machokey):
         try:
             await i.user.add_roles(discord.Object(id=int(ROLE_ID)), reason="Redeemed license")
         except Exception as ex:
-            print("[role]", ex)
+            logger.error("cannot give role %s: %r (the bot's role must be above it)", ROLE_ID, ex)
     await log(emb("🎟️ Key redeemed", f"{i.user.mention} redeemed `{l['key']}` · {l['plan']}", GREEN))
     return l, None
 
@@ -234,7 +287,7 @@ async def send_lua(i):
     f = discord.File(io.BytesIO(body.encode("utf-8")), filename="tagapaslang_loader.lua")
     await i.followup.send(embed=e, file=f, ephemeral=True)
     age = acct_age_days(i.user)
-    await log(emb("📜 Lua claimed", f"{i.user.mention} · `{l['key']}` · {l['plan']}" + (f" · acct {age}d" if age is not None else ""), PURPLE))
+    await log(emb("📜 Lua claimed", f"{i.user.mention} · `{l['key']}` · {l['plan']}" + (f" · acct {age}d" if age is not None else ""), BRAND))
 
 
 @tree.command(name="redeemlua", description="Get your menu Lua loader (only for members with a redeemed key)")
@@ -292,9 +345,8 @@ async def send_status(i):
     if "error" in cfg:
         return await i.followup.send(embed=emb("📡 Menu status", "🔴 **Website offline / waking up**", RED), ephemeral=True)
     try:
-        async with aiohttp.ClientSession() as s:
-            async with s.get(f"{WEB}/api/config", timeout=aiohttp.ClientTimeout(total=30)) as r:
-                c = await r.json()
+        async with client.http_site.get(f"{WEB}/api/config") as r:
+            c = await r.json()
     except Exception:
         c = {}
     maint = c.get("maintenance")
@@ -346,10 +398,10 @@ async def status(i: discord.Interaction):
 
 @tree.command(name="help", description="How to get and use the menu")
 async def help_cmd(i: discord.Interaction):
-    e = emb("📖 Tagapaslang Menu — Help", "ADVANCE LUA MENU", PURPLE, [
+    e = emb("📖 Tagapaslang Menu — Help", "ADVANCE LUA MENU", BRAND, [
         ("Members", "`/redeem` redeem a key\n`/redeemlua` get the Lua loader\n`/mykey` see plan & time left\n`/resetkey` change Macho key (1× / 7 days)\n`/status` server & menu status", False),
         ("Admins", "`/genkey` `/adduser` `/extend` `/suspend` `/unsuspend` `/revoke` `/keyinfo`\n"
-                   "`/keys` `/stats` `/online` `/activity` `/announce` `/maintenance` `/panel`", False)])
+                   "`/keys` `/stats` `/online` `/activity` `/announce` `/maintenance` `/panel` `/botcheck`", False)])
     await reply(i, e)
 
 
@@ -372,7 +424,7 @@ async def genkey(i: discord.Interaction, days: app_commands.Range[int, 0, 3650],
     e = emb("🔑 Keys generated", "```\n" + "\n".join(r["keys"]) + "\n```", GREEN,
             [("Plan", r["plan"], True), ("Amount", str(len(r["keys"])), True), ("Redeem with", "`/redeem`", True)])
     await i.followup.send(embed=e, ephemeral=True)
-    await log(emb("🔑 Keys generated", f"{i.user.mention} generated **{len(r['keys'])}× {r['plan']}**", PURPLE))
+    await log(emb("🔑 Keys generated", f"{i.user.mention} generated **{len(r['keys'])}× {r['plan']}**", BRAND))
 
 
 @tree.command(name="adduser", description="(Admin) Give someone menu access directly")
@@ -386,7 +438,7 @@ async def adduser(i: discord.Interaction, name: str, machokey: str, months: app_
     if "error" in r:
         return await i.followup.send(embed=err(r["error"]), ephemeral=True)
     await i.followup.send(embed=lic_embed(r["license"], "➕ User added"), ephemeral=True)
-    await log(emb("➕ User added", f"{i.user.mention} added **{name}** · {r['license']['plan']}", PURPLE))
+    await log(emb("➕ User added", f"{i.user.mention} added **{name}** · {r['license']['plan']}", BRAND))
 
 
 @tree.command(name="extend", description="(Admin) Add days to a license")
@@ -398,7 +450,7 @@ async def extend(i: discord.Interaction, key: str, days: app_commands.Range[int,
     if "error" in r:
         return await i.followup.send(embed=err(r["error"]), ephemeral=True)
     await i.followup.send(embed=lic_embed(r["license"], f"⏫ Extended +{days} day(s)"), ephemeral=True)
-    await log(emb("⏫ Key extended", f"{i.user.mention} extended `{r['license']['key']}` by {days}d", PURPLE))
+    await log(emb("⏫ Key extended", f"{i.user.mention} extended `{r['license']['key']}` by {days}d", BRAND))
 
 
 @tree.command(name="suspend", description="(Admin) Temporarily disable a license (can be resumed)")
@@ -424,31 +476,38 @@ async def unsuspend(i: discord.Interaction, key: str):
 
 
 class ConfirmRevoke(discord.ui.View):
-    def __init__(self, key):
+    def __init__(self, key, origin):
         super().__init__(timeout=30)
-        self.key = key
+        self.key, self.origin = key, origin
 
     @discord.ui.button(label="Yes, revoke", style=discord.ButtonStyle.danger)
     async def yes(self, i: discord.Interaction, b: discord.ui.Button):
-        r = await call("revoke", key=self.key)
         self.stop()
-        if r.get("ok"):
-            await i.response.edit_message(embed=emb("✅ Revoked", f"`{self.key}` was deleted.", GREEN), view=None)
-            await log(emb("🗑️ Key revoked", f"{i.user.mention} revoked `{self.key}`", RED))
-        else:
-            await i.response.edit_message(embed=err(r.get("error", "Key not found.")), view=None)
+        await i.response.defer()  # the website can take longer than Discord's 3 second limit
+        r = await call("revoke", key=self.key)
+        if not r.get("ok"):
+            return await i.edit_original_response(embed=err(r.get("error", "Key not found.")), view=None)
+        await i.edit_original_response(embed=emb("✅ Revoked", f"`{self.key}` was deleted.", GREEN), view=None)
+        await log(emb("🗑️ Key revoked", f"{i.user.mention} revoked `{self.key}`", RED))
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
     async def no(self, i: discord.Interaction, b: discord.ui.Button):
         self.stop()
         await i.response.edit_message(embed=emb("Cancelled"), view=None)
 
+    async def on_timeout(self):
+        try:
+            await self.origin.edit_original_response(embed=emb("Timed out", "Nothing was revoked. Run `/revoke` again."), view=None)
+        except discord.HTTPException:
+            pass
+
 
 @tree.command(name="revoke", description="(Admin) Permanently delete a license key")
 @admin()
 async def revoke(i: discord.Interaction, key: str):
-    await i.response.send_message(embed=emb("⚠️ Revoke key?", f"`{key.strip()}` will be deleted for good.", AMBER),
-                                  view=ConfirmRevoke(key.strip()), ephemeral=True)
+    key = key.strip()[:64]
+    await i.response.send_message(embed=emb("⚠️ Revoke key?", f"`{key}` stops working immediately.", AMBER),
+                                  view=ConfirmRevoke(key, i), ephemeral=True)
 
 
 @tree.command(name="keyinfo", description="(Admin) Look up a license key")
@@ -477,7 +536,7 @@ async def keys(i: discord.Interaction, status: app_commands.Choice[str] = None):
         return await i.followup.send(embed=emb("No keys", "No keys match that filter."), ephemeral=True)
     lines = [f"`{l['key']}` · {l['plan']} · {STATUS_ICON.get(l['status'], l['status'])}" + (f" · **{l['user']}**" if l["user"] else "")
              for l in rows]
-    await i.followup.send(embed=emb(f"🗂️ Keys ({len(rows)} of {r['total']})", "\n".join(lines)), ephemeral=True)
+    await i.followup.send(embed=emb(f"🗂️ Keys ({len(rows)} of {r['total']})", fit(lines, 4096)), ephemeral=True)
 
 
 @tree.command(name="stats", description="(Admin) License statistics")
@@ -487,7 +546,7 @@ async def stats(i: discord.Interaction):
     r = await call("stats")
     if "error" in r:
         return await i.followup.send(embed=err(r["error"]), ephemeral=True)
-    await i.followup.send(embed=emb("📊 Stats", None, PURPLE, [
+    await i.followup.send(embed=emb("📊 Stats", None, BRAND, [
         ("Total", str(r["total"]), True), ("🟢 Active", str(r["Claimed"]), True), ("🟡 Unclaimed", str(r["Unclaimed"]), True),
         ("🔴 Expired", str(r["Expired"]), True), ("⏸️ Suspended", str(r["Suspended"]), True),
         ("👥 Online now", str(r["online"]), True)]), ephemeral=True)
@@ -509,7 +568,7 @@ async def online(i: discord.Interaction):
     if not on:
         return await i.followup.send(embed=emb("👥 Online", "Nobody is using the menu right now."), ephemeral=True)
     lines = [f"🟢 **{u['user']}**" + (f" · {u['ingame']}" if u["ingame"] else "") + f" · {u['plan']} · {dur(u['session'])}" for u in on]
-    await i.followup.send(embed=emb(f"👥 Online now ({len(on)})", "\n".join(lines), GREEN), ephemeral=True)
+    await i.followup.send(embed=emb(f"👥 Online now ({len(on)})", fit(lines, 4096), GREEN), ephemeral=True)
 
 
 @tree.command(name="activity", description="(Admin) Recent things users did in the menu + top features")
@@ -522,8 +581,8 @@ async def activity(i: discord.Interaction):
     verb = {"on": "enabled", "off": "disabled", "use": "used"}
     feed = [f"<t:{e['ts']}:R> **{e['user']}** {verb.get(e['state'], 'used')} `{e['label']}`" for e in r["feed"]] or ["No activity yet."]
     top = [f"`{t['label']}` — {t['count']}×" for t in r["top"][:8]] or ["—"]
-    await i.followup.send(embed=emb("📈 Menu activity", None, PURPLE, [
-        ("Recent", "\n".join(feed), False), ("Top features", "\n".join(top), False)]), ephemeral=True)
+    await i.followup.send(embed=emb("📈 Menu activity", None, BRAND, [
+        ("Recent", fit(feed), False), ("Top features", fit(top), False)]), ephemeral=True)
 
 
 @tree.command(name="announce", description="(Admin) Set the announcement shown in the menu on load (empty = clear)")
@@ -535,7 +594,7 @@ async def announce(i: discord.Interaction, text: str = ""):
     if "error" in r:
         return await i.followup.send(embed=err(r["error"]), ephemeral=True)
     await i.followup.send(embed=emb("📢 Announcement " + ("set" if text else "cleared"), text or None, GREEN), ephemeral=True)
-    await log(emb("📢 Announcement", f"{i.user.mention}: {text or '(cleared)'}", PURPLE))
+    await log(emb("📢 Announcement", f"{i.user.mention}: {text or '(cleared)'}", BRAND))
 
 
 @tree.command(name="maintenance", description="(Admin) Lock the menu for everyone (except menu admins) while you update")
@@ -571,7 +630,7 @@ def build_panel():
             "`01`  **Redeem**  Press **Redeem Key** and enter your `TGP-` key and your Macho key.\n"
             "`02`  **Get Lua**  Press **Get Lua** to receive your personal loader.\n"
             "`03`  **Run it**  Paste it in your executor. That's it.\n\u200b"),
-        color=PURPLE)
+        color=BRAND)
     e.set_author(name="TAGAPASLANG MENU", icon_url=logo)
     e.add_field(name="YOUR KEY", value="`/redeem`  activate a license\n`/mykey`  plan and time left\n`/resetkey`  link a new Macho key", inline=True)
     e.add_field(name="YOUR LUA", value="`/redeemlua`  get your loader\nAlways the latest version\nBound to your Macho key", inline=True)
@@ -585,22 +644,39 @@ def build_panel():
 @tree.command(name="panel", description="(Admin) Post the redeem panel in this channel")
 @admin()
 async def panel(i: discord.Interaction):
+    await i.response.defer(ephemeral=True)  # uploading the banner can take longer than 3 seconds
     e, files = build_panel()
-    await i.channel.send(embed=e, files=files, view=PanelView())
-    await i.response.send_message(embed=emb("✅ Panel posted", "Delete the old panel message — it can't show the new buttons."), ephemeral=True)
+    try:
+        ch = client.get_channel(i.channel_id) or await client.fetch_channel(i.channel_id)
+        await ch.send(embed=e, files=files, view=PanelView())
+    except discord.Forbidden:
+        return await i.followup.send(embed=err("I can't post here. Give the bot View Channel, Send Messages, Embed Links and Attach Files in this channel."), ephemeral=True)
+    await i.followup.send(embed=emb("✅ Panel posted", "You can delete the old panel message.", GREEN), ephemeral=True)
+
+
+@tree.command(name="botcheck", description="(Admin) Test the website link and the log channel")
+@admin()
+async def botcheck(i: discord.Interaction):
+    await i.response.defer(ephemeral=True)
+    t = time.time()
+    r = await call("stats")
+    ms = int((time.time() - t) * 1000)
+    went = await log(emb("🧪 Log test", f"{i.user.mention} ran `/botcheck`", BRAND)) if "error" not in r else None
+    st = await call("logstatus") if "error" not in r else {}
+    logs = {"channel": f"🟢 Sent to <#{LOG_CHANNEL_ID}>", "webhook": "🟢 Handed to the website webhook"}.get(
+        went, "🔴 Nowhere to log. Set LOG_CHANNEL_ID in bot.env or SECLOG_WEBHOOK on Render.")
+    if went == "webhook" and st.get("last_error"):
+        logs = "🔴 Webhook problem: " + st["last_error"][:300]
+    await i.followup.send(embed=emb("🧪 Bot check", None, GREEN if went and "🔴" not in logs else AMBER, [
+        ("Website", f"🔴 {r['error']}" if "error" in r else f"🟢 Linked ({ms} ms)", False), ("Logs", logs, False)]), ephemeral=True)
 
 
 # --------------------------------------------------------------------------- run
 @client.event
 async def on_ready():
     await client.change_presence(activity=discord.Activity(type=discord.ActivityType.watching, name="ADVANCE LUA MENU"))
-    if GUILD_ID:
-        g = discord.Object(id=int(GUILD_ID))
-        tree.copy_global_to(guild=g)
-        await tree.sync(guild=g)
-    else:
-        await tree.sync()
-    print(f"[bot] online as {client.user}")
+    logger.info("online as %s", client.user)
 
 
-client.run(TOKEN)
+if __name__ == "__main__":
+    client.run(TOKEN, log_handler=None)
