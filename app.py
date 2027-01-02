@@ -496,7 +496,9 @@ class Store:
             h = self.holder(mk)
             if not h:
                 continue
+            kind, rec = self._index()[mk]
             out.append({"user": h[0], "plan": h[1], "expires": h[2], "ingame": p["name"],
+                        "key": rec["key"] if kind == "lic" else "",
                         "active": sorted(k for k, v in p.get("features", {}).items() if v) if age <= 80 else [],
                         "online": age <= 80, "ago": int(age), "session": int(p["ts"] - p["first"])})
         out.sort(key=lambda r: (not r["online"], r["ago"]))
@@ -689,6 +691,11 @@ class Store:
         self.changed()
         return lic, None
 
+    def expires_within(self, lic, hours):
+        """True for an active, dated license that ends within `hours`."""
+        return (self.status(lic) == "Claimed" and bool(lic["expires"]) and lic["expires"] != "LIFETIME"
+                and parse_exp(lic["expires"]) - now() < timedelta(hours=hours))
+
     def expiring(self, hours):
         t, out = now(), []
         for l in self.licenses:
@@ -704,7 +711,8 @@ class Store:
         c = {"Claimed": 0, "Unclaimed": 0, "Expired": 0, "Suspended": 0}
         for l in self.licenses:
             c[self.status(l)] += 1
-        return {**c, "total": len(self.licenses), "online": sum(1 for u in self.online_list() if u["online"])}
+        return {**c, "total": len(self.licenses), "Expiring": sum(self.expires_within(l, 72) for l in self.licenses),
+                "online": sum(1 for u in self.online_list() if u["online"])}
 
     def revoke(self, key):
         lic = self.find(key)
@@ -1536,7 +1544,7 @@ async def keys_page(req):
     except ValueError:
         limit, off = 50, 0
     rows = [l for l in store.licenses
-            if (not st or st == "All" or store.status(l) == st)
+            if (not st or st == "All" or (store.expires_within(l, 72) if st == "Expiring" else store.status(l) == st))
             and (not needle or needle in " ".join((l["key"], l["user"], l["machokey"], l["plan"], str(l.get("discord_id", "")), l.get("note", ""))).lower())]
     sorts = {"created": lambda l: l.get("created", ""), "user": lambda l: (l["user"] or "~").lower(),
              "plan": lambda l: (l.get("days", 0) or 10 ** 9), "status": lambda l: store.status(l),
